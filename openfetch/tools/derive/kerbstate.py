@@ -17,7 +17,7 @@ from the two cut ends with the same rules, and compared with the hidden piece (P
         street was rebuilt after the council surveyed it, e.g. Church St Parramatta for the 2024 light rail)]
         [--endzone E (H13: no outline points in the last E m before a council kerb end; a tangent fillet onto the straight fit behind it)]
         [--extend (H14) [--buildings rings.json: an extension within 0.5 m of a footprint is refused]]
-        [--judged (H18, needs --ground: a side is drawn only if every 20 m window has a LiDAR kerb-rise read within 3 m and nothing would be cut; else the whole side is blank)]
+        [--judged (H18, needs --ground: a side is drawn only if every 20 m window has 3 LiDAR kerb-rise reads within 3 m and nothing would be cut; else the whole side is blank)]
         [--ground dir (kerbpcw 0.5 m LiDAR ground grids <x km>_<y km>.npz: a side whose kerb step lies mostly over 3 m from it is refused)]
     python3 kerbstate.py --known kerbs.geojson surface.geojson roads.geojson report.json [--pavement]
     python3 kerbstate.py --selftest
@@ -46,7 +46,7 @@ MIN_LEN = 4 * SMOOTH
 # 5/5 cut, OK lines 0/32; pack-1 OK 1/33. GSTEP from 10 cm: 6-9 cm rises inside the carriageway (resurfacing
 # joints, vehicle edges) stopped the walk on pack-1 OK 03 and 11. Uncovered or unjudged stretches are kept as drawn.
 GSTEP, GOFF, GSHARE, GWIN, GMERGE = (0.10, 0.35), 3.0, 0.5, 40.0, 10.0
-JW = 20.0   # H18 --judged window
+JW, JMIN = 20.0, 3   # H18 --judged: every JW m window needs JMIN LiDAR reads within GOFF m of the line (the eye misses about 1 in 8, the window rule is the gate)
 HIDE_MIN, HIDE_FROM, HIDE_TO = 60.0, 0.3, 0.7
 # H13 geometric end zone (MR1, 28 Nov 2026; --endzone E, 0 = off): the corner hook (about 2 % of joins) is the outline wrapping the lot splay near
 # the corner, so inside the last E m before each council kerb end the outline-offset points are ignored. The main-road line is the straight
@@ -344,12 +344,12 @@ class World:
         return np.array(out).reshape(-1, 2)
 
     def fully_judged(self, line):
-        """H18: every JW m window along the side holds a LiDAR kerb-rise read within GOFF m of the line, and nothing in it would be cut (so no
+        """H18: every JW m window along the side holds JMIN LiDAR kerb-rise reads within GOFF m of the line, and nothing in it would be cut (so no
         mid-side cut leaves a free end); a side that fails is left blank whole, junction to junction"""
         G = LineString(line); o = self.rise_offsets(G); s, v = o[:, 0], o[:, 1]; ok = np.isfinite(v) & (np.abs(np.nan_to_num(v)) <= GOFF)
         edges = list(np.arange(0, G.length - JW / 2, JW)) + [G.length + 1e-6]
-        if not all(ok[(s >= a) & (s < b)].any() for a, b in zip(edges[:-1], edges[1:])):
-            return "not fully judged by LiDAR (a 20 m window with no kerb-rise read within 3 m)"
+        if not all(ok[(s >= a) & (s < b)].sum() >= JMIN for a, b in zip(edges[:-1], edges[1:])):
+            return "not fully judged by LiDAR (a 20 m window with under 3 kerb-rise reads within 3 m)"
         return None if self.cut(line)[1] == 0 else "LiDAR cut would leave a free end"
 
     def cut(self, line):
@@ -535,10 +535,12 @@ def selftest():
     # H18: fully judged sides only: a kerb rise at the line all along keeps the side, no ground at all or ground missing along the east half blanks it whole
     assert len(World([k1, k2], foot, roads, ground=grid(10), judged=True).sides()[0]) == 1, "judged all along: kept"
     wj = World([k1, k2], foot, roads, ground=kerbpcw.Ground("/nonexistent"), judged=True); gj, whyj = wj.sides()
-    assert not gj and whyj["not fully judged by LiDAR (a 20 m window with no kerb-rise read within 3 m)"] == 1, whyj
+    assert not gj and whyj["not fully judged by LiDAR (a 20 m window with under 3 kerb-rise reads within 3 m)"] == 1, whyj
     east = grid(10); ze = east.mem[(0, 0)].copy(); ze[:, int(50 / kerbpcw.RES):] = np.nan; east.mem[(0, 0)] = ze
     assert not World([k1, k2], foot, roads, ground=east, judged=True).sides()[0], "ground missing on the east half: blank, not cut"
-    assert len(World([k1, k2], foot, roads, ground=east).sides()[0]) == 1, "without --judged the same side is kept as drawn"
+    thin = grid(10); zt = thin.mem[(0, 0)].copy(); cols = np.arange(zt.shape[1]) * kerbpcw.RES
+    zt[:, (cols % 20) >= 1.5] = np.nan; thin.mem[(0, 0)] = zt          # ground only in 1.5 m stripes every 20 m: one read per window, under JMIN
+    assert not World([k1, k2], foot, roads, ground=thin, judged=True).sides()[0], "windows with 1-2 reads: blank (JMIN 3)"
     print("kerbstate selftest pass")
     return 0
 
