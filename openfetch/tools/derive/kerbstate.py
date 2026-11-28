@@ -60,7 +60,7 @@ EZ_FIT, EZ_STRAIGHT, EZ_MISS, EZ_TURN, EZ_RET = 30.0, 0.4, 1.5, 15.0, 15.0
 # the fit line (at most EX_RUN m, no street centreline crossed, not through the footpath surface), then a fillet of radius EX_R m (smaller if the
 # run is short) turns onto the fit line, which rejoins the old line 12 m from the end. The new piece is its own feature (piece "extension");
 # where the miss is EX_MISS m or less, or the extension is refused, the old line is kept unchanged (nothing is newly blanked). Council points never move.
-EX_MISS, EX_RUN, EX_R, EX_FROM, EX_PHI, EX_BLD = 1.5, 12.0, 6.0, 12.0, 160.0, 0.5   # EX_BLD: --buildings (Overture footprints, EPSG:7856 rings json)
+EX_MISS, EX_RUN, EX_R, EX_FROM, EX_PHI, EX_BLD, EX_NEAR = 1.5, 12.0, 6.0, 12.0, 160.0, 0.5, 2.5   # EX_NEAR = kerbreview INSIDE_D (2.5 m); an extension may not tip a council kerb over INSIDE_SHARE   # EX_BLD: --buildings (Overture footprints, EPSG:7856 rings json)
 
 
 def parts(g):
@@ -196,6 +196,21 @@ class World:
                 line = r[0] if k == 0 else r[0][::-1]; ex[k] = (r[1], r[2])     # (new piece from the council end to where the old line rejoins, its length of old line replaced)
         return line, tuple(ex)
 
+    def tips_inside(self, P, li=None):
+        """kerbreview 'inside' (1 m chunks, INSIDE_D 2.5 m, INSIDE_SHARE 0.8): would the new line P tip a council kerb over it?
+        The same measure as kerbreview.insides, so what this refuses is what the geometry check would flag"""
+        def share(k, others):
+            n = max(int(np.ceil(k.length)), 1); ch = [shapely.ops.substring(k, i * k.length / n, (i + 1) * k.length / n) for i in range(n)]
+            return sum(c.length for c in ch if any(o.distance(c) < EX_NEAR for o in others)) / k.length
+        for j in self.KT.query(P.buffer(EX_NEAR)):
+            k = self.KL[j]
+            if k.length < 1 or k.distance(P) >= EX_NEAR:
+                continue
+            others = [self.KL[i] for i in self.KT.query(k.buffer(EX_NEAR)) if i != j and self.KL[i].distance(k) < EX_NEAR]
+            if share(k, others + [P]) >= 0.8 > (share(k, others) if others else 0.0):
+                return True
+        return False
+
     def extend_one(self, g, e, li):
         L = g.length
         if L < EX_FROM + 20:
@@ -235,6 +250,8 @@ class World:
             self.why_ext["extension refused: runs through the footpath surface"] += 1; return None
         if self.BT is not None and any(self.BL[i].distance(P) < EX_BLD for i in self.BT.query(P.buffer(EX_BLD))):
             self.why_ext["extension refused: within 0.5 m of a building footprint"] += 1; return None
+        if self.tips_inside(P, li):
+            self.why_ext["extension refused: it would put a council kerb inside other kerbs (kerbreview inside)"] += 1; return None
         rest = shapely.ops.substring(g, EXs, L)
         self.why_ext["extension drawn"] += 1
         return [tuple(p) for p in piece] + [tuple(p[:2]) for p in rest.coords][1:], [tuple(p) for p in piece], EXs
@@ -315,6 +332,9 @@ class World:
                 return "crosses a council kerb"
         if not G.is_simple:
             return "loops"
+        if self.ext or self.judged:
+            if self.tips_inside(G):
+                return "would put a council kerb inside other kerbs (kerbreview inside)"
         return line
 
     def rise_offsets(self, G, step=2.0):
@@ -530,6 +550,9 @@ def selftest():
     bld = [Polygon([(4, 9), (6, 9), (6, 11), (4, 11)])]          # a footprint on the extension's way: refused, the old line stays
     wb = World([k6, k2], foot8, roads, extend=True, buildings=bld); gb = wb.sides()[0]
     assert len(gb) == 1 and wb.why_ext["extension refused: within 0.5 m of a building footprint"] == 1, (gb, wb.why_ext)
+    nb, nb2 = LineString([(30, 8.0), (30, 16.0)]), LineString([(27.5, 8.0), (27.5, 11.0)])   # a kerb half inside another: a piece alongside tips it over INSIDE_SHARE
+    wn = World([nb, nb2], foot8, roads, extend=True)
+    assert wn.tips_inside(LineString([(32, 8), (32, 16)]), -1) and not wn.tips_inside(LineString([(40, 8), (40, 16)]), -1), "tips_inside"
     w9 = World([k1, k2], foot, roads, extend=True); got9 = w9.sides()[0]
     assert len(got9) == 1 and not w9.why_ext["extension drawn"], "a kerb that already meets the line is left as drawn"
     # H18: fully judged sides only: a kerb rise at the line all along keeps the side, no ground at all or ground missing along the east half blanks it whole
