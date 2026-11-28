@@ -15,6 +15,7 @@ from the two cut ends with the same rules, and compared with the hidden piece (P
     python3 kerbstate.py kerbs.geojson surface.geojson roads.geojson out.geojson [--pavement] [--all-streets] [--why why.json]
         [--tram railways.geojson (NSW Railway layer; classsubtype 2 light rail: a side with light rail alongside is left blank, the
         street was rebuilt after the council surveyed it, e.g. Church St Parramatta for the 2024 light rail)]
+        [--endzone E (H13: no outline points in the last E m before a council kerb end; a tangent fillet onto the straight fit behind it)]
         [--ground dir (kerbpcw 0.5 m LiDAR ground grids <x km>_<y km>.npz: a side whose kerb step lies mostly over 3 m from it is refused)]
     python3 kerbstate.py --known kerbs.geojson surface.geojson roads.geojson report.json [--pavement]
     python3 kerbstate.py --selftest
@@ -44,6 +45,13 @@ MIN_LEN = 4 * SMOOTH
 # joints, vehicle edges) stopped the walk on pack-1 OK 03 and 11. Uncovered or unjudged stretches are kept as drawn.
 GSTEP, GOFF, GSHARE, GWIN, GMERGE = (0.10, 0.35), 3.0, 0.5, 40.0, 10.0
 HIDE_MIN, HIDE_FROM, HIDE_TO = 60.0, 0.3, 0.7
+# H13 geometric end zone (MR1, 28 Nov 2026; --endzone E, 0 = off): the corner hook (about 2 % of joins) is the outline wrapping the lot splay near
+# the corner, so inside the last E m before each council kerb end the outline-offset points are ignored. The main-road line is the straight
+# fit of the stretch E..E+EZ_FIT m back (EZ_FIT shortened to 12 m where the stretch is not straight within EZ_STRAIGHT), and it meets the
+# council end along the council kerb's own end tangent (cubic fillet, tangent at both ends). Refused (the side is dropped, never left with a
+# free end): the fit line misses the council end by over EZ_MISS m, or the fillet turns more than the council return's own turn + EZ_TURN deg.
+# A council point is never moved.
+EZ_FIT, EZ_STRAIGHT, EZ_MISS, EZ_TURN, EZ_RET = 30.0, 0.4, 1.5, 15.0, 15.0
 
 
 def parts(g):
@@ -52,6 +60,11 @@ def parts(g):
 
 def read(fn):
     return [f for f in json.load(open(fn))["features"] if f.get("geometry")]
+
+
+def fit_line(P):
+    c = P.mean(0); d = np.linalg.svd(P - c)[2][0]
+    return c, d, float(np.abs((P - c) @ np.array([-d[1], d[0]])).max())
 
 
 def ring_sub(ring, a, b):
@@ -70,8 +83,8 @@ def turning(pts):
 
 
 class World:
-    def __init__(self, kerbs, surface, roads, pavement=False, all_streets=False, tram=(), ground=None):
-        self.ground = ground
+    def __init__(self, kerbs, surface, roads, pavement=False, all_streets=False, tram=(), ground=None, endzone=0.0):
+        self.ground = ground; self.ez = endzone
         self.tram = list(tram); self.TT = STRtree(self.tram) if self.tram else None
         self.KL = [p for g in kerbs for p in parts(g) if p.length > 0.5]; self.KT = STRtree(self.KL)
         U = shapely.unary_union([g.buffer(0) for g in surface])
@@ -151,7 +164,48 @@ class World:
             vv = np.where(S < S[-1] - RAMP, vm, vm + (vo - vm) * (S - (S[-1] - RAMP)) / RAMP) if lo else np.where(S > RAMP, vm, vo + (vm - vo) * S / RAMP)
         off = Q + nrm * vv[:, None]
         G = LineString([tuple(e1)] + [tuple(p) for p in off[1:-1]] + [tuple(e2)]).simplify(0.05); line = [tuple(p) for p in G.coords]
+        if self.ez > 0:
+            line = self.endzones(line, e1, e2, l1, l2)
+            if isinstance(line, str):
+                return line
+            G = LineString(line)
         return self.check(G, line, l1, l2)
+
+    def endzones(self, line, e1, e2, l1, l2):
+        """H13: replace the last ez m at each end by a tangent fillet from the council end onto the straight fit of the stretch behind it"""
+        for k, (e, li) in enumerate(((e1, l1), (e2, l2))):
+            g = LineString(line if k == 0 else line[::-1]); r = self.endzone_one(g, np.asarray(e, float), li)
+            if isinstance(r, str):
+                return r
+            line = r if k == 0 else r[::-1]
+        return line
+
+    def endzone_one(self, g, e, li):
+        L = g.length; E = min(self.ez, (L - 8.0) / 2)
+        if E < 4.0:
+            return "end zone: side too short for two end zones"
+        def pts(a, b):
+            return np.array([g.interpolate(x).coords[0][:2] for x in np.arange(a, b + 1e-6, 1.0)])
+        S = pts(E, min(E + EZ_FIT, L - E)); c, d, res = fit_line(S)
+        if res > EZ_STRAIGHT:
+            S = pts(E, min(E + 12.0, L - E)); c, d, res = fit_line(S)
+        if len(S) < 6:
+            return "end zone: no stretch to fit"
+        if d @ (e - c) < 0:
+            d = -d                                  # d points from the stretch towards the council end
+        if abs((e - c)[0] * d[1] - (e - c)[1] * d[0]) > EZ_MISS:
+            return "end zone: fit line misses the council end by over 1.5 m"
+        t = self.end_dir(li, e); w = -d               # leave e along the kerb's own tangent, arrive on the fit heading away from e
+        kl = self.KL[li]; c0 = np.asarray(kl.coords[0][:2]); ret = shapely.ops.substring(kl, 0, min(EZ_RET, kl.length)) if np.hypot(*(c0 - e)) < 1e-6 \
+            else shapely.ops.substring(kl, max(kl.length - EZ_RET, 0), kl.length)
+        phi = np.degrees(np.arccos(np.clip(t @ w, -1, 1)))
+        if phi > turning(ret.coords)[0] + EZ_TURN:
+            return "end zone: fillet turns more than the council return"
+        P = np.asarray(g.interpolate(E).coords[0][:2]); k = np.hypot(*(P - e)) / 3
+        B = np.array([(1 - u) ** 3 * e + 3 * (1 - u) ** 2 * u * (e + t * k) + 3 * (1 - u) * u ** 2 * (P - w * k) + u ** 3 * P
+                      for u in np.linspace(0, 1, max(4, int(np.hypot(*(P - e))) + 1))])
+        rest = shapely.ops.substring(g, E, L)
+        return [tuple(e)] + [tuple(p) for p in B[1:-1]] + [tuple(p[:2]) for p in rest.coords]
 
     def check(self, G, line, l1, l2):
         if G.length > MAX_LEN:
@@ -360,6 +414,22 @@ def selftest():
     zw = np.where(yy >= 4, 0.15, 0.0).astype(np.float32)[:, None].repeat(n, 1); zw[:, int(50 / kerbpcw.RES):] = half.mem[(0, 0)][:, int(50 / kerbpcw.RES):]
     half.mem[(0, 0)] = zw; gh = World([k1, k2], foot, roads, ground=half).sides()[0]
     assert len(gh) == 1 and min(x for x, y in gh[0][0]) > 40, ("west half 6 m off: cut, east half kept", gh)
+    # H13: a lot splay near the corner makes the outline bow 3.5 m away from the road for 8 m: the old side hooks there, the end zone fit keeps it on the
+    # straight (y = 10), never moves the council end, and a kerb ending square with no return is refused
+    foot7 = [Polygon([(8, 11), (14, 11), (16, 14.5), (20, 14.5), (22, 11), (92, 11), (92, 80), (8, 80)])]
+    def hook(G):
+        return max(abs(y - 10) for x, y in G.coords if x < 40)
+    old = World([k1, k2], foot7, roads).sides()[0]
+    assert len(old) == 1 and hook(LineString(old[0][0])) > 2.5, "synthetic hook is drawn without the end zone"
+    new = World([k1, k2], foot7, roads, endzone=16).sides()[0]
+    assert len(new) == 1 and hook(LineString(new[0][0])) < 1.0, "end zone 16 m removes a hook that sits inside it"
+    assert new[0][0][0] == old[0][0][0] and new[0][0][-1] == old[0][0][-1], "council ends are never moved"
+    assert all(hook(LineString(g[0])) < 1.0 for g in World([k1, k2], foot7, roads, endzone=12).sides()[0]), "end zone 12: hook gone or side refused, never drawn"
+    ok = World([k1, k2], foot, roads, endzone=12).sides()[0]; base = World([k1, k2], foot, roads).sides()[0]
+    assert len(ok) == 1 and max(LineString(ok[0][0]).distance(Point(p)) for p in base[0][0]) < 0.5, "a straight side stays put"
+    k5 = LineString([(10, 60), (10, 10)])   # a kerb that stops square on the main road, no return: the fillet would turn 90 deg, refused
+    sq, whyq = World([k5, k2], foot, roads, endzone=12).sides()
+    assert not sq and whyq["end zone: fillet turns more than the council return"] == 1, whyq
     print("kerbstate selftest pass")
     return 0
 
@@ -368,7 +438,7 @@ def main(a):
     if a == ["--selftest"]:
         return selftest()
     pav = "--pavement" in a; alls = "--all-streets" in a
-    pos = [x for i, x in enumerate(a) if not x.startswith("--") and not (i and a[i - 1] in ("--why", "--tram", "--ground"))]
+    pos = [x for i, x in enumerate(a) if not x.startswith("--") and not (i and a[i - 1] in ("--why", "--tram", "--ground", "--endzone"))]
     rd = lambda fn: [shape(f["geometry"]) for f in read(fn)]
     roads = [(f["properties"], shape(f["geometry"])) for f in read(pos[2])]
     if a[0] == "--known":
@@ -378,7 +448,8 @@ def main(a):
     if "--ground" in a:
         import kerbpcw
         gr = kerbpcw.Ground(a[a.index("--ground") + 1])
-    w = World(rd(pos[0]), rd(pos[1]), roads, pav, alls, tram, gr); got, why = w.sides()
+    ez = float(a[a.index("--endzone") + 1]) if "--endzone" in a else 0.0
+    w = World(rd(pos[0]), rd(pos[1]), roads, pav, alls, tram, gr, ez); got, why = w.sides()
     F = to_feats(got); json.dump({"type": "FeatureCollection", "features": F}, open(pos[3], "w"))
     if "--why" in a:
         json.dump(dict(why), open(a[a.index("--why") + 1], "w"), indent=1)
