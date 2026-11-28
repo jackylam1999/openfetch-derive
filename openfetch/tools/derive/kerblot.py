@@ -71,11 +71,46 @@ PART = 0.85      # an earlier ring enclosing under 85 % of the block's land is a
 NOMEASURE = []
 LANE_RUN = 12.0  # m: a longer run of the front facing only a lane centreline is a rear or service lane, never kerbed here (with
                  # --cad; 19 Nov 2026 close-up reviews: 7 of 30 refused rings ran a slot or spur down a lane wider than LANE_W)
+SPLAY_FAR = 0.0   # Vic 20 m: a near-square block corner whose lots are cut back (splay, paved corner) still meets at the two kerb lines'
+                  # corner when that corner is within this of both side ends (review 9 R3, Fitzroy North: the chord cut 20 m diagonally across a paved corner)
+SPLAY_ANG = (60.0, 120.0)   # deg at the corner: acute corners (Carlton / North Melbourne chords, 26-33 deg) keep the chord: their corner point spikes 7-14 m
+JOINS = []   # diagnostic: every mitre corner join (a1, b0, X, used, t)
+SAME_STREET_SPREAD = 0   # Vic 1.5 m: one block face along one street measured twice with widths this far apart is left blank
+                         # (Vic review 19 Nov 2026: two rings wandered 4-8 m into the street between two pieces of one street)
+CORNER_MIN = False   # corner_min(): tried for Vic 19 Nov 2026, made 17 of 48 rings step out past corners; kept off
+STRAIGHT_WIN = 15    # samples (2 m apart) for straighten()
+MITRE = False        # Vic True: mitre_parts()
+SHORT_SIDE = 12.0   # m: an unmeasured side shorter than this is filled between its neighbours (Vic 30: block ends between two streets)
+NOTCH = 5             # samples (10 m): a shorter stretch between two of one street's stretches is a notch
+OSM_ALONE = True   # Vic aerial False: where the aerial finds no road the OSM line alone drew rings along the lot front past wide grass verges (review 7 V10, Bellfield)
+GUTTER_WINS = bool(os.environ.get("KERB_GUTTER_WINS"))   # test only: the gutter is used even where the OSM path line lies past it
+GUTTER = None   # Vic: an object with side_width(P, N, C) (kerbvic/mbdem.py), set by kerbvic/run_vic.py
+NARROW_JOIN_FH = ()   # Vic (6,): a local street in a reserve under LANE_W ("Little" streets, 5-7 m, flush or one-sided) is joined like a lane
 STREET_N, STREET_IQR = 8, 1.2   # a named street's own footpath width: 8 measures at least, middle half within 1.2 m
 
 
+EPSG = int(os.environ.get("KERB_EPSG", "7856"))   # 7855 for Victoria (kerblot_vic.py)
+SW_K, SW_FAR, SW_NEED, SW_LO = 2.17, 0.35, 0.4, 0.5
+SW_ALONE_W = 24.0   # m: the OSM line alone measures only wide, fully paved streets (Carlton, East Melbourne 30 m: 66-74 % within
+                    # 1 m); in 20 m streets with grass verges (Kensington, Brunswick) it falls metres short
+PATH_HALF = 0.4   # m: half a footpath; the OSM path line must lie at least this far on the lot side of the gutter's kerb   # OSM footpath line: kerb at 2.17 x its distance from the lot front (Vic width study, 18 Nov 2026)
+
+
 def tf():
-    return Transformer.from_crs(4326, 7856, always_xy=True).transform, Transformer.from_crs(7856, 4326, always_xy=True).transform
+    return Transformer.from_crs(4326, EPSG, always_xy=True).transform, Transformer.from_crs(EPSG, 4326, always_xy=True).transform
+
+
+def sw_width(rays, m, C, W, ctx):
+    """Footpath width from the OSM footpath line on this side (Vic, no LiDAR): 5 City of Melbourne boxes against the council's own
+    kerbs put the kerb at 2.17 x the line's distance from the lot front, 61-74 % of samples within 1 m and 3 % over 3 m off. A line
+    further out than SW_FAR of the reserve is the other side's footpath; fewer than SW_NEED of the side's samples is not measured."""
+    if not ctx.get("sw"):
+        return None
+    hi = np.minimum(np.minimum(C, SW_FAR * W), 8.0)
+    s = first_hit(rays[m], ctx["sw_t"], ctx["sw"], lo=SW_LO, hi=hi[m])
+    if np.isfinite(s).sum() < max(5, SW_NEED * m.sum()):
+        return None
+    return float(SW_K * np.nanmedian(s))   # a line drawn on the lot boundary (under SW_LO out) says nothing about the width
 
 
 def lines_ll(path, to):
@@ -168,6 +203,23 @@ def front_samples(comp):
     return P, nrm
 
 
+def two_judge(rays, m, C, W, P, N, ctx):
+    """Vic width without LiDAR points: the gutter in a coarse ground model (ctx["gutter"], kerbvic/mbdem.py) first, the OSM footpath
+    line second. The OSM line marks the path, not the kerb: where a grass verge lies between them (Brunswick back streets, 20 m
+    reserves, 7 m carriageways) 2.17 x its distance falls metres short (Brunswick, 325 sides measured both ways: the gutter was
+    1.5-3.6 m wider on 10 %, all of them 15-20 m streets whose OSM width left a 13-16 m carriageway). So with a gutter, the OSM line
+    only has to lie on the lot side of it; a side whose path line lies beyond the gutter is left blank."""
+    g = ctx["gutter"].side_width(P[m], N[m], W[m] / 2) if ctx.get("gutter") is not None else None
+    o = sw_width(rays, m, C, W, ctx)
+    if g is not None:
+        if o is not None and o / SW_K + PATH_HALF > g and not GUTTER_WINS:
+            return None, ""
+        return g, "ground gutter" + (" (osm path inside)" if o is not None else "")
+    if o is not None and float(np.nanmedian(W[m])) >= SW_ALONE_W and OSM_ALONE:
+        return o, "osm footpath this side"
+    return None
+
+
 def street_ok(vals):
     """Median footpath width of one named street, when there are enough measures and they agree (inner-city streets keep one
     footpath width along their length more often than not; a street whose measures spread is not used)."""
@@ -202,6 +254,123 @@ def street_feet(stl, names, land0, raw, raw_t, drawn, drawn_t, foot):
                 d = (F - K)[ok]
                 foot.setdefault(nm, {}).setdefault(key, []).extend(d[(d >= D_MIN) & (d <= D_MAX)].round(2).tolist())
 
+
+
+def straighten(off, win=STRAIGHT_WIN):
+    """A kerb runs straight (or on the street's own curve) past lots set back from the street: the side's offset points are put
+    on a running median of their distance from the side's best-fit line, over `win` samples (Vic review 5, 19 Nov 2026: 3 of 40
+    rings stepped 2-4 m sideways where a few lots' fronts jog in or out)."""
+    if len(off) < 5 or win < 3:
+        return off
+    c = off.mean(axis=0); u = np.linalg.svd(off - c)[2][0]; v = np.array([-u[1], u[0]])
+    t = (off - c) @ u; r = (off - c) @ v
+    h = win // 2
+    rs = np.array([np.median(r[max(0, i - h): i + h + 1]) for i in range(len(r))])
+    return c + np.outer(t, u) + np.outer(rs, v)
+
+
+def fill_notches(CID, most=NOTCH):
+    """A short stretch of front between two stretches facing the same street is a notch (a lane mouth, a set-back lot), not a
+    street side of its own: it takes that street's id, so the kerb runs straight across it (Vic review 5, 19 Nov 2026: a lane
+    mouth made its own side and the corner joins either side of it pushed a 2 m bump into Bell St)."""
+    c = np.asarray(CID).copy(); n = len(c)
+    for _ in range(4):
+        start = next((i for i in range(n) if c[i] != c[i - 1]), None)
+        if start is None:
+            return c
+        runs, cur = [], [start]
+        for k in range(1, n):
+            i = (start + k) % n
+            if c[i] == c[cur[-1]]:
+                cur.append(i)
+            else:
+                runs.append(cur); cur = [i]
+        runs.append(cur)
+        if len(runs) < 3:
+            return c
+        changed = False
+        for j, r in enumerate(runs):
+            a, b = runs[j - 1], runs[(j + 1) % len(runs)]
+            if len(r) <= most and c[r[0]] != c[a[-1]] and c[a[-1]] == c[b[0]] and c[a[-1]] >= 0:
+                c[r] = c[a[-1]]; changed = True
+        if not changed:
+            return c
+    return c
+
+
+def mitre_parts(P, N, D, CID, fan=25.0):
+    """The kerb as each street side's own offset strip, joined at block corners where the two offset lines meet (then rounded by
+    smooth()), the way a kerb return is set out. Round buffers per sample (the default) carry the wider side's width round the
+    corner as an arc, which swings 2-4 m into the junction; carrying the narrower width instead stepped 2-4 m out 10 m past the
+    corner (Vic reviews 19 Nov 2026: 6 of 40, then 17 of 48). Corner samples whose normal turns more than `fan` deg off their
+    side's mean are left to the join."""
+    n = len(P)
+    if n < 4:
+        return []
+    CID = fill_notches(CID)
+    start = next((i for i in range(n) if CID[i] != CID[i - 1]), None)
+    order = list(range(n)) if start is None else [(start + k) % n for k in range(n)]
+    runs, cur = [], [order[0]]
+    for i in order[1:]:
+        if CID[i] == CID[cur[-1]]:
+            cur.append(i)
+        else:
+            runs.append(cur); cur = [i]
+    runs.append(cur)
+    keep = []
+    for r in runs:
+        mn = N[r].mean(axis=0); mn /= max(np.hypot(*mn), 1e-9)
+        k = [i for i in r if float(np.dot(N[i], mn)) > np.cos(np.radians(fan))]
+        if len(k) >= 2:
+            keep.append(k)
+    parts = []
+    offs = {}
+    for k in keep:
+        off = straighten(P[k] + N[k] * D[k][:, None])
+        offs[k[0]], offs[k[-1]] = off[0], off[-1]
+        parts.append(Polygon(np.vstack([P[k], off[::-1]])).buffer(0))
+    if start is None or len(keep) < 2:
+        return parts
+    for a_, b_ in zip(keep, keep[1:] + keep[:1]):
+        a0, a1 = P[a_[-2]] + N[a_[-2]] * D[a_[-2]], offs[a_[-1]]
+        b0, b1 = offs[b_[0]], P[b_[1]] + N[b_[1]] * D[b_[1]]
+        a0 = a1 - (P[a_[-1]] - P[a_[-2]]); b1 = b0 + (P[b_[1]] - P[b_[0]])
+        da, db = a1 - a0, b1 - b0
+        den = da[0] * db[1] - da[1] * db[0]
+        ring = [P[a_[-1]], a1]
+        if abs(den) > 1e-6 * max(np.hypot(*da) * np.hypot(*db), 1e-9):
+            t = ((b0[0] - a0[0]) * db[1] - (b0[1] - a0[1]) * db[0]) / den
+            X = a0 + da * t
+            near = 2 * max(D[a_[-1]], D[b_[0]]) + 4
+            ok = t > 0.5 and np.hypot(*(X - a1)) < near and np.hypot(*(X - b0)) < near
+            if not ok and t > 0.5 and SPLAY_FAR and max(np.hypot(*(X - a1)), np.hypot(*(X - b0))) < SPLAY_FAR:
+                va, vb = a1 - X, b0 - X
+                turn = np.degrees(np.arccos(np.clip(va @ vb / max(np.hypot(*va) * np.hypot(*vb), 1e-9), -1, 1)))
+                ok = SPLAY_ANG[0] <= turn <= SPLAY_ANG[1]   # a square corner behind a cut-back (splayed or paved) lot corner
+            JOINS.append((a1.tolist(), b0.tolist(), X.tolist(), bool(ok), float(t)))
+            if ok:
+                ring.append(X)
+        ring += [b0, P[b_[0]]]
+        ring += [P[i] for i in order[order.index(a_[-1]):order.index(b_[0]) + 1][1:-1]] [::-1] if order.index(a_[-1]) < order.index(b_[0]) else []
+        g = Polygon(ring).buffer(0)
+        if g.area > 0:
+            parts.append(g)
+    return parts
+
+
+def corner_min(D, CID, street, k=4):
+    """Where the front turns from one street to the next, the narrower footpath runs round the corner (Vic review 19 Nov 2026: 6 of
+    40 rings swung 3-4 m out into the junction where a wide side's width was carried round the corner to a narrow side)."""
+    n = len(D); out = D.copy()
+    cid = np.where(street, CID, -1)
+    for i in range(n):
+        j = (i + 1) % n
+        if cid[i] >= 0 and cid[j] >= 0 and cid[i] != cid[j]:
+            idx = [(i + o) % n for o in range(-k - 3, k + 4)]
+            lo = min(D[(i + o) % n] for o in range(-k, k + 1))
+            for q in idx:
+                out[q] = min(out[q], lo)
+    return out
 
 
 def smooth(p):
@@ -332,6 +501,15 @@ def judge_block(comp, ctx):
             v, how = rv, "lidar road edge"   # where the asphalt starts in the LiDAR ground intensity (kerbroad.py, KN11)
         elif ctx["ground"] is not None and (pv := kpw.side_width(ctx["ground"], P[m], N[m], float(np.nanmedian(W[m])) / 2)) is not None:
             v, how = pv, kpw.LAST
+        elif (vv := two_judge(rays, m, C, W, P, N, ctx)) is not None:
+            if vv[0] is None:
+                return "footpath measures disagree", None
+            v, how = vv
+        elif not ctx.get("borrow", True):
+            if n * STEP < SHORT_SIDE:
+                continue   # a short block end takes the width tapered between its measured neighbours
+            NOMEASURE.append((nm, int(n), {}, 0, 0, 0))
+            return "no footpath measure", None
         elif np.isfinite(d_ownd[m]).sum() >= need:
             v, how = float(np.nanmedian(d_ownd[m])), "earlier kerb this side"
         elif street_ok(tab.get("lidar")):
@@ -353,12 +531,23 @@ def judge_block(comp, ctx):
                 "w_med": round(float(np.nanmedian(W[m])), 1), "measured": round(v + CW_MIN, 2) if how else None, "how": how}
             return "street too narrow for a footpath", None
         D[m] = v; used[str(nm) + ":" + str(int(cid))] = (round(v, 2), how)
+    if SAME_STREET_SPREAD:
+        per = {}
+        for key, (val, _) in used.items():
+            per.setdefault(key.rsplit(":", 1)[0], []).append(val)
+        if any(max(v) - min(v) > SAME_STREET_SPREAD for v in per.values()):
+            return "widths differ along one street", None
     fill = np.isnan(D)
     if fill.all():
         return "no footpath measure", None
     D[fill] = np.interp(np.flatnonzero(fill), np.flatnonzero(~fill), D[~fill], period=len(D))
-    segs = [shapely.convex_hull(Point(P[i]).buffer(D[i], quad_segs=8).union(Point(P[(i + 1) % len(P)]).buffer(D[(i + 1) % len(P)], quad_segs=8)))
-            for i in range(len(P))]   # tapered, not the larger width: a corner where two widths meet steps out and back (a wobble)
+    if CORNER_MIN:
+        D = corner_min(D, CID, street)
+    if MITRE:
+        segs = mitre_parts(P, N, D, np.where(street, CID, -2))
+    else:
+        segs = [shapely.convex_hull(Point(P[i]).buffer(D[i], quad_segs=8).union(Point(P[(i + 1) % len(P)]).buffer(D[(i + 1) % len(P)], quad_segs=8)))
+                for i in range(len(P))]   # tapered, not the larger width: a corner where two widths meet steps out and back (a wobble)
     poly = smooth(unary_union(segs + [comp]))
     if poly.geom_type != "Polygon" and sorted(g.area for g in poly.geoms)[-2] > 1.0:
         return "ring splits when smoothed", None
@@ -460,7 +649,8 @@ def main(a):
     lots_all, road_lots = drop_road_lots(lots_all, [g for g, fh, _ in ground if fh != LANE_FH])
     cad = kc.Cad(a[a.index("--cad") + 1], road_lots) if "--cad" in a else None
     LT = STRtree(lots_all)
-    RW = [LineString(t) for t in ka.read_kerbs(a[2]) if len(t) > 1]
+    RW = [LineString(t) for t in ka.read_kerbs(a[2], EPSG) if len(t) > 1]
+    SW = lines_ll(a[a.index("--sidewalks") + 1], to) if "--sidewalks" in a else []
     DR = lines_ll(a[3], to)
     MS = lines_ll(a[a.index("--measure") + 1], to) if "--measure" in a else DR
     ROAD = krd.Road(a[a.index("--road") + 1], [g for g, fh, _ in ground if fh != LANE_FH]) if "--road" in a else None
@@ -506,9 +696,9 @@ def main(a):
         cell, frame, land0, narrow, stg, raw, dr, ms = data = cell_data(x, y)
         lanes = []
         for p in narrow:
-            inside = sum(g.intersection(p).length for g, fh, _ in stg if fh != LANE_FH and g.intersects(p))
+            inside = sum(g.intersection(p).length for g, fh, _ in stg if fh != LANE_FH and fh not in NARROW_JOIN_FH and g.intersects(p))
             if not (long_side(p) > 15 and inside > STREET_LONG * long_side(p)) and not any(
-                    fh == NARROW_ST and g.intersection(p).length > 10 for g, fh, _ in stg if g.intersects(p)):
+                    fh == NARROW_ST and fh not in NARROW_JOIN_FH and g.intersection(p).length > 10 for g, fh, _ in stg if g.intersects(p)):
                 lanes.append(p)
         if "--foot-in" not in a:
             cell_foot[(x, y)] = feet_of(x, y, data)
@@ -536,7 +726,9 @@ def main(a):
         B = buildings(a[4], [(x + i, y + j) for i in (-1, 0, 1) for j in (-1, 0, 1)], to)
         ctx = {"road": ROAD, "land_b": LB, "land_t": STRtree(LB), "st": [g for g, _, _ in stg], "st_name": [n for _, _, n in stg], "st_fh": [fh for _, fh, _ in stg], "foot": foot if "--foot-in" in a else pool(x, y),
                "raw": raw, "raw_t": STRtree(raw), "drawn": dr, "drawn_t": STRtree(dr), "meas": ms, "meas_t": STRtree(ms), "bld": B, "bld_t": STRtree(B), "lanes": lanes, "cad": cad,
-               "ground": kpw.Ground(a[a.index("--ground") + 1]) if "--ground" in a else None}
+               "ground": kpw.Ground(a[a.index("--ground") + 1]) if "--ground" in a else None,
+               "sw": [g for g in SW if g.intersects(frame)], "borrow": "--no-borrow" not in a, "gutter": GUTTER}
+        ctx["sw_t"] = STRtree(ctx["sw"])
         for c in comps:
             rp = c.representative_point()
             if not cell.contains(rp) or not c.within(frame.buffer(-30)) or c.area < MIN_A:

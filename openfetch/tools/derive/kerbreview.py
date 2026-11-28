@@ -63,14 +63,15 @@ KINDS = ('cross', 'poke', 'self', 'fold', 'dup', 'inside', 'beside', 'near', 'me
 CAP = {'cross': 0.0, 'poke': 0.0, 'self': 0.0, 'fold': 0.0, 'dup': 0.0, 'inside': 0.0, 'beside': 0.0, 'near': 99, 'merge': 0.0, 'gap': 99, 'loop': 0.0}   # near, merge: measured only until a visual run confirms them
 RATCHET = 0.10                        # a later version may be at most 10 % worse than the best passing one, per kind
 HERE = os.path.dirname(os.path.abspath(__file__))
-CASES = os.path.join(HERE, 'kerbreview-cases.json')
+EPSG = int(os.environ.get("KERB_EPSG", "7856"))   # 7855 for Victoria (vic-kerbs): lines in MGA 55 and the Vicmap aerial on the sheet
+CASES = os.path.join(HERE, 'kerbreview-cases.json' if EPSG == 7856 else f'kerbreview-cases-{EPSG}.json')   # cases are grid points: one file per grid
 IMG = ("https://maps.six.nsw.gov.au/arcgis/rest/services/public/NSW_Imagery/MapServer/export?bbox={},{},{},{}&bboxSR=7856"
        "&imageSR=7856&size={},{}&format=jpg&f=image")
 
 
 def load(path):
     d = json.load(gzip.open(path) if path.endswith('.gz') else open(path))
-    tr = Transformer.from_crs(7844, 7856, always_xy=True)
+    tr = Transformer.from_crs(7844, EPSG, always_xy=True)
     lines = []
     for f in d['features']:
         g = f['geometry']
@@ -310,6 +311,13 @@ def photo(x0, y0, x1, y1, px):
     """The NSW aerial for a box, never a stand-in: the export service, then the tile cache, else the review stops (a sheet of flat
     tiles let nobody judge anything, 20 Nov 2026, P-0220)."""
     from PIL import Image
+    if EPSG == 7855:   # Victoria: the Vicmap aerial (base.maps.vic.gov.au, zoom 19, 0.25 m) resampled to MGA 55 by kerbvic/mosaic.py
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'kerbvic'))
+        from mosaic import mosaic
+        im = Image.fromarray(mosaic(x0, y0, x1, y1, (x1 - x0) / px, 19)).resize((px, px))
+        if blank(im):
+            raise SystemExit('no Vicmap aerial for the review sheet at %.0f %.0f (P-0220: a flat tile cannot be judged)' % (x0, y0))
+        return im
     for k in range(3):
         try:
             r = urllib.request.urlopen(urllib.request.Request(IMG.format(x0, y0, x1, y1, px, px),

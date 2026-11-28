@@ -7,7 +7,7 @@ tools/mirror/kerbs-check.py can refuse the version:
         it) for over LANE_RUN m. A kerb crossing a lane mouth or turning a few metres into it is not a run along it.
 Every 1 km square a line touches must have lots, roads and footprints, or the guard fails (no input = not checked).
 
-    python3 kerbguard.py kerbs.geojson[.gz] lots_dir roads_dir buildings_dir out.json --official a.json[,b.json] [--zones zone_dir] [--drop kept.geojson.gz] [--lotclamp clamped.geojson.gz [--h2 | --h3]]
+    python3 kerbguard.py kerbs.geojson[.gz] lots_dir roads_dir buildings_dir out.json --official a.json[,b.json] [--zones zone_dir] [--drop kept.geojson.gz] [--lotclamp clamped.geojson.gz [--h2 | --h3]] [--epsg 7855]
     python3 kerbguard.py --selftest
 buildings_dir holds kerbgrid-run/bldall.py files <x>_<y>.json (km square numbers, lon/lat footprints).
 official: a line runs within OFF_D m of an official council kerb line for OFF_RUN m or more (it doubles the council kerb; 19 Nov
@@ -15,6 +15,7 @@ official: a line runs within OFF_D m of an official council kerb line for OFF_RU
         version's area; "--official none" records that no council has kerbs there. kerbs-check.py refuses a guard without this check.
 --zones <dir> (or "none" for a place with no NSW zoning, e.g. Victoria; recorded in guards.json) adds the land-use and private-land guards of kerbland.py (zoning cells <x>_<y>.json; kerbs-check refuses a guard without them).
 --lotclamp (H-L1; --h2 = H-L2 pinned ends, lanes under 10 m left, blank to real ends; --h3 = H-L2 with refused runs left as traced, nothing cut, the rule MR2 pack2 tests; kerblotclamp.py, card MR2) writes the version with every traced kerb moved off the lot fronts (1.2 m clear, 3 m at most, refused pieces cut at a real return; official lines never touched); counts go in guards.json "lotclamp".
+        Council kerbs drawn as polygons (City of Melbourne kerb strips) count by their outlines. --epsg 7855 for Victoria (MGA 55 cells).
 --drop writes the version without the failing lines (whole lines only: a line is kept whole or left out, never cut).
 """
 import glob, gzip, json, os, sys
@@ -97,6 +98,9 @@ def selftest():
     json.dump({"features": [{"geometry": {"type": "LineString", "coordinates": [[-3, 18.5], [103, 18.5]]}}]}, open(fn, "w"))
     off, names = doubled([good, mouth, over], fn, lambda x, y: (x, y))   # good runs 1.5 m beside the council kerb: doubled
     assert list(off) == [0] and names == ["council.json"], off
+    json.dump({"features": [{"geometry": {"type": "Polygon", "coordinates": [[[-3, 18.3], [103, 18.3], [103, 18.6], [-3, 18.6], [-3, 18.3]]]}}]}, open(fn, "w"))
+    off, _ = doubled([good, mouth, over], fn, lambda x, y: (x, y))     # a council kerb strip drawn as a polygon counts by its outline
+    assert list(off) == [0], off
     json.dump({"features": []}, open(fn, "w"))
     try:
         doubled([good], fn, lambda x, y: (x, y)); raise AssertionError("empty council file passed")
@@ -125,7 +129,8 @@ def doubled(G, files, to):
         n0 = len(O)
         for f in json.load(open(fn))["features"]:
             g = f.get("geometry") or {}
-            for c in ([g.get("coordinates")] if g.get("type") == "LineString" else g.get("coordinates") or [] if g.get("type") == "MultiLineString" else []):
+            t, cs = g.get("type"), g.get("coordinates") or []
+            for c in ([cs] if t == "LineString" else cs if t in ("MultiLineString", "Polygon") else [r for q in cs for r in q] if t == "MultiPolygon" else []):
                 if c and len(c) > 1:
                     O.append(LineString([to(*p[:2]) for p in c]))
         COUNTS[os.path.basename(fn)] = len(O) - n0
@@ -194,7 +199,8 @@ def lotclamp_file(F, G, lots, streets, out, back, soft=False, h2=False):
 
 def main(a):
     from pyproj import Transformer
-    to = Transformer.from_crs(4326, 7856, always_xy=True).transform
+    ep = int(a[a.index("--epsg") + 1]) if "--epsg" in a else 7856
+    to = Transformer.from_crs(4326, ep, always_xy=True).transform
     op = gzip.open if a[0].endswith(".gz") else open
     F = json.load(op(a[0], "rt"))["features"]
     G = [LineString([to(*c[:2]) for c in f["geometry"]["coordinates"]]) for f in F]
@@ -235,7 +241,7 @@ def main(a):
     if zdir and zdir != "none":
         land, lotin = landuse(G, zdir, list(alllots.values()), cells)
     off, offn = doubled(G, a[a.index("--official") + 1] if "--official" in a else None, to)
-    back = Transformer.from_crs(7856, 4326, always_xy=True).transform
+    back = Transformer.from_crs(ep, 4326, always_xy=True).transform
     pt = lambda i: [round(v, 6) for v in back(*G[i].interpolate(0.5, normalized=True).coords[0])]
     res = {"check": "openfetch-derive kerbguard.py", "file": os.path.basename(a[0]), "lines": len(G), "cells": len(cells),
            "missing_cells": missing, "roof": len(roof), "lane": len(lane),
