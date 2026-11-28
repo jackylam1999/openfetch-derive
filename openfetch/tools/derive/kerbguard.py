@@ -7,13 +7,14 @@ tools/mirror/kerbs-check.py can refuse the version:
         it) for over LANE_RUN m. A kerb crossing a lane mouth or turning a few metres into it is not a run along it.
 Every 1 km square a line touches must have lots, roads and footprints, or the guard fails (no input = not checked).
 
-    python3 kerbguard.py kerbs.geojson[.gz] lots_dir roads_dir buildings_dir out.json --official a.json[,b.json] [--zones zone_dir] [--drop kept.geojson.gz]
+    python3 kerbguard.py kerbs.geojson[.gz] lots_dir roads_dir buildings_dir out.json --official a.json[,b.json] [--zones zone_dir] [--drop kept.geojson.gz] [--lotclamp clamped.geojson.gz]
     python3 kerbguard.py --selftest
 buildings_dir holds kerbgrid-run/bldall.py files <x>_<y>.json (km square numbers, lon/lat footprints).
 official: a line runs within OFF_D m of an official council kerb line for OFF_RUN m or more (it doubles the council kerb; 19 Nov
         2026, 102 lines doubled the City of Parramatta kerbs). --official names every council kerb file (lon/lat GeoJSON) for the
         version's area; "--official none" records that no council has kerbs there. kerbs-check.py refuses a guard without this check.
 --zones <dir> (or "none" for a place with no NSW zoning, e.g. Victoria; recorded in guards.json) adds the land-use and private-land guards of kerbland.py (zoning cells <x>_<y>.json; kerbs-check refuses a guard without them).
+--lotclamp (H-L1, kerblotclamp.py, card MR2) writes the version with every traced kerb moved off the lot fronts (1.2 m clear, 3 m at most, refused pieces cut at a real return; official lines never touched); counts go in guards.json "lotclamp".
 --drop writes the version without the failing lines (whole lines only: a line is kept whole or left out, never cut).
 """
 import glob, gzip, json, os, sys
@@ -102,6 +103,14 @@ def selftest():
     except SystemExit:
         pass
     assert doubled([good], None, None) == ({}, None) and doubled([good], "none", None) == ({}, [])
+    import kerblotclamp
+    kerblotclamp.selftest()
+    shallow = LineString([(-30, 16), (20, 16), (50, 21.5), (80, 16), (130, 16)])   # H-L1 end to end: one line 1.5 m into a lot, one 4 m into it
+    deep = LineString([(0, 24), (100, 24)])
+    feat = lambda g: {"type": "Feature", "properties": {"source": "model"}, "geometry": {"type": "LineString", "coordinates": [list(c) for c in g.coords]}}
+    fn2 = os.path.join(tempfile.mkdtemp(), "clamped.geojson.gz")
+    st2 = lotclamp_file([feat(shallow), feat(deep)], [shallow, deep], lots, streets, fn2, lambda x, y: (x, y))
+    assert st2["moved_lines"] == 1 and st2["cut_lines"] == 1 and 0 < st2["max_shift"] <= 3.0, st2
     print("kerbguard selftest pass")
     return 0
 
@@ -157,6 +166,31 @@ def landuse(G, zdir, lots, cells):
     return kerbland.land_bad(G, polys), kerbland.lot_bad(G, lots)
 
 
+def lotclamp_file(F, G, lots, streets, out, back, soft=False):
+    """Run kerblotclamp.clamp_line on every traced (source == model) line and write the clamped version to out (lon/lat)."""
+    import kerblotclamp as K
+    LT, ST = STRtree(lots), STRtree(streets)
+    nodes = K.junctions(streets); NT = STRtree(nodes) if nodes else None
+    feats, st = [], dict(lines=len(F), moved_lines=0, moved_m=0.0, cut_lines=0, cut_m=0.0, unfixed_m=0.0, max_shift=0.0)
+    for f, g in zip(F, G):
+        pr = dict(f.get("properties") or {})
+        if pr.get("source") != "model":
+            feats.append(f); continue
+        ls, info = K.clamp_line(g, [lots[int(t)] for t in LT.query(g.buffer(45))], [streets[int(t)] for t in ST.query(g.buffer(70))],
+                                [nodes[int(t)] for t in NT.query(g.buffer(40))] if NT else [], True, soft)
+        if info["moved_m"]:
+            st["moved_lines"] += 1; st["moved_m"] += info["moved_m"]; st["max_shift"] = max(st["max_shift"], info["shift"])
+            pr.update(lotclamp=info["shift"], lotclamp_m=info["moved_m"])
+        if info["cut"]:
+            st["cut_lines"] += 1; st["cut_m"] += info.get("cut_total_m", 0.0); pr["lotcut"] = True
+        st["unfixed_m"] += info.get("unfixed_m", 0.0)
+        for q in ls:
+            feats.append({"type": "Feature", "properties": dict(pr, length_m=round(q.length, 1)),
+                          "geometry": {"type": "LineString", "coordinates": [[round(v, 8) for v in back(*c[:2])] for c in q.coords]}})
+    json.dump({"type": "FeatureCollection", "features": feats}, gzip.open(out, "wt"))
+    return {k: round(v, 1) if isinstance(v, float) else v for k, v in st.items()}
+
+
 def main(a):
     from pyproj import Transformer
     to = Transformer.from_crs(4326, 7856, always_xy=True).transform
@@ -170,7 +204,7 @@ def main(a):
             for y in range(int(y0 // 1000), int(y1 // 1000) + 1):
                 cells.setdefault((x, y), []).append(i)
     missing, roof, lane = [], {}, {}
-    alllots = {}
+    alllots, allst = {}, {}
     for (x, y), idx in sorted(cells.items()):
         n = f"{x * 1000}_{y * 1000}"
         paths = [os.path.join(a[1], n + ".json"), os.path.join(a[2], n + ".json"), os.path.join(a[3], f"{x}_{y}.json")]
@@ -183,6 +217,8 @@ def main(a):
         st = [q for g in st for q in getattr(g, "geoms", [g]) if q.geom_type == "LineString"]
         for q in lots:
             alllots[q.wkb] = q
+        for q in st:
+            allst[q.wkb] = q
         bl = []
         for f in json.load(open(paths[2]))["features"]:
             p = Polygon([to(*c[:2]) for c in f["geometry"]["coordinates"][0]]).buffer(0)
@@ -208,6 +244,8 @@ def main(a):
            "official_files": offn, "official_lines": COUNTS, "official": len(off) if offn is not None else None,
            "official_at": [[pt(i), v] for i, v in sorted(off.items())][:200],
            "result": "pass" if not (missing or roof or lane or off or offn is None or land or lotin or not zdir) else "fail"}
+    if "--lotclamp" in a:   # H-L1 (card MR2): traced kerbs never on or inside a lot; moved pieces get lotclamp, refused pieces are cut
+        res["lotclamp"] = lotclamp_file(F, G, list(alllots.values()), list(allst.values()), a[a.index("--lotclamp") + 1], back)
     json.dump(res, open(a[4], "w"), indent=1)
     print(res["result"], json.dumps({k: res[k] for k in ("lines", "cells", "roof", "lane", "official", "land", "lot")}), "missing", len(missing))
     if "--drop" in a:
