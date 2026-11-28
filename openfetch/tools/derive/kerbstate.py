@@ -17,6 +17,7 @@ from the two cut ends with the same rules, and compared with the hidden piece (P
         street was rebuilt after the council surveyed it, e.g. Church St Parramatta for the 2024 light rail)]
         [--endzone E (H13: no outline points in the last E m before a council kerb end; a tangent fillet onto the straight fit behind it)]
         [--extend (H14) [--buildings rings.json: an extension within 0.5 m of a footprint is refused]]
+        [--judged (H18, needs --ground: a side is drawn only if every 20 m window has a LiDAR kerb-rise read within 3 m and nothing would be cut; else the whole side is blank)]
         [--ground dir (kerbpcw 0.5 m LiDAR ground grids <x km>_<y km>.npz: a side whose kerb step lies mostly over 3 m from it is refused)]
     python3 kerbstate.py --known kerbs.geojson surface.geojson roads.geojson report.json [--pavement]
     python3 kerbstate.py --selftest
@@ -45,6 +46,7 @@ MIN_LEN = 4 * SMOOTH
 # 5/5 cut, OK lines 0/32; pack-1 OK 1/33. GSTEP from 10 cm: 6-9 cm rises inside the carriageway (resurfacing
 # joints, vehicle edges) stopped the walk on pack-1 OK 03 and 11. Uncovered or unjudged stretches are kept as drawn.
 GSTEP, GOFF, GSHARE, GWIN, GMERGE = (0.10, 0.35), 3.0, 0.5, 40.0, 10.0
+JW = 20.0   # H18 --judged window
 HIDE_MIN, HIDE_FROM, HIDE_TO = 60.0, 0.3, 0.7
 # H13 geometric end zone (MR1, 28 Nov 2026; --endzone E, 0 = off): the corner hook (about 2 % of joins) is the outline wrapping the lot splay near
 # the corner, so inside the last E m before each council kerb end the outline-offset points are ignored. The main-road line is the straight
@@ -90,8 +92,8 @@ def turning(pts):
 
 
 class World:
-    def __init__(self, kerbs, surface, roads, pavement=False, all_streets=False, tram=(), ground=None, endzone=0.0, extend=False, buildings=()):
-        self.why_ext = collections.Counter(); self.ground = ground; self.ez = endzone; self.ext = extend; self.BL = list(buildings); self.BT = STRtree(self.BL) if self.BL else None; self.last_ext = (None, None); self.last_orig = None
+    def __init__(self, kerbs, surface, roads, pavement=False, all_streets=False, tram=(), ground=None, endzone=0.0, extend=False, buildings=(), judged=False):
+        self.why_ext = collections.Counter(); self.ground = ground; self.ez = endzone; self.ext = extend; self.judged = judged; self.BL = list(buildings); self.BT = STRtree(self.BL) if self.BL else None; self.last_ext = (None, None); self.last_orig = None
         self.tram = list(tram); self.TT = STRtree(self.tram) if self.tram else None
         self.KL = [p for g in kerbs for p in parts(g) if p.length > 0.5]; self.KT = STRtree(self.KL)
         U = shapely.unary_union([g.buffer(0) for g in surface])
@@ -341,6 +343,15 @@ class World:
             out.append((s, dq - e))
         return np.array(out).reshape(-1, 2)
 
+    def fully_judged(self, line):
+        """H18: every JW m window along the side holds a LiDAR kerb-rise read within GOFF m of the line, and nothing in it would be cut (so no
+        mid-side cut leaves a free end); a side that fails is left blank whole, junction to junction"""
+        G = LineString(line); o = self.rise_offsets(G); s, v = o[:, 0], o[:, 1]; ok = np.isfinite(v) & (np.abs(np.nan_to_num(v)) <= GOFF)
+        edges = list(np.arange(0, G.length - JW / 2, JW)) + [G.length + 1e-6]
+        if not all(ok[(s >= a) & (s < b)].any() for a, b in zip(edges[:-1], edges[1:])):
+            return "not fully judged by LiDAR (a 20 m window with no kerb-rise read within 3 m)"
+        return None if self.cut(line)[1] == 0 else "LiDAR cut would leave a free end"
+
     def cut(self, line):
         """the line's pieces after cutting every stretch the LiDAR kerb rise puts more than GOFF m off (pieces under MIN_LEN dropped)"""
         G = LineString(line); o = self.rise_offsets(G)
@@ -376,6 +387,10 @@ class World:
                 if isinstance(r, str):
                     why[r] += 1
                 else:
+                    if self.judged and self.ground is not None:
+                        bad = self.fully_judged(r)
+                        if bad:
+                            why[bad] += 1; why["m blank"] += round(LineString(r).length); continue
                     why["drawn"] += 1; v0, v1 = A[k][1], A[(k + 1) % len(A)][1]; x0, x1 = self.last_ext; r0 = self.last_orig if (x0 or x1) else r
                     pieces = [r0]                      # the LiDAR cut runs on the old line, as before; an extension is put back where its end survives (H14)
                     if self.ground is not None:
@@ -517,6 +532,13 @@ def selftest():
     assert len(gb) == 1 and wb.why_ext["extension refused: within 0.5 m of a building footprint"] == 1, (gb, wb.why_ext)
     w9 = World([k1, k2], foot, roads, extend=True); got9 = w9.sides()[0]
     assert len(got9) == 1 and not w9.why_ext["extension drawn"], "a kerb that already meets the line is left as drawn"
+    # H18: fully judged sides only: a kerb rise at the line all along keeps the side, no ground at all or ground missing along the east half blanks it whole
+    assert len(World([k1, k2], foot, roads, ground=grid(10), judged=True).sides()[0]) == 1, "judged all along: kept"
+    wj = World([k1, k2], foot, roads, ground=kerbpcw.Ground("/nonexistent"), judged=True); gj, whyj = wj.sides()
+    assert not gj and whyj["not fully judged by LiDAR (a 20 m window with no kerb-rise read within 3 m)"] == 1, whyj
+    east = grid(10); ze = east.mem[(0, 0)].copy(); ze[:, int(50 / kerbpcw.RES):] = np.nan; east.mem[(0, 0)] = ze
+    assert not World([k1, k2], foot, roads, ground=east, judged=True).sides()[0], "ground missing on the east half: blank, not cut"
+    assert len(World([k1, k2], foot, roads, ground=east).sides()[0]) == 1, "without --judged the same side is kept as drawn"
     print("kerbstate selftest pass")
     return 0
 
@@ -537,7 +559,7 @@ def main(a):
         gr = kerbpcw.Ground(a[a.index("--ground") + 1])
     ez = float(a[a.index("--endzone") + 1]) if "--endzone" in a else 0.0
     w = World(rd(pos[0]), rd(pos[1]), roads, pav, alls, tram, gr, ez, "--extend" in a,
-              [Polygon(r) for r in json.load(open(a[a.index("--buildings") + 1]))] if "--buildings" in a else ()); got, why = w.sides()
+              [Polygon(r) for r in json.load(open(a[a.index("--buildings") + 1]))] if "--buildings" in a else (), "--judged" in a); got, why = w.sides()
     F = to_feats(got); json.dump({"type": "FeatureCollection", "features": F}, open(pos[3], "w"))
     if "--why" in a:
         json.dump(dict(why), open(a[a.index("--why") + 1], "w"), indent=1)
