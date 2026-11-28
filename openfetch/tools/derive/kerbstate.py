@@ -16,6 +16,8 @@ from the two cut ends with the same rules, and compared with the hidden piece (P
         [--tram railways.geojson (NSW Railway layer; classsubtype 2 light rail: a side with light rail alongside is left blank, the
         street was rebuilt after the council surveyed it, e.g. Church St Parramatta for the 2024 light rail)]
         [--endzone E (H13: no outline points in the last E m before a council kerb end; a tangent fillet onto the straight fit behind it)]
+        [--extend (H14) [--buildings rings.json: an extension within 0.5 m of a footprint is refused]]
+        [--judged (H18, needs --ground: a side is drawn only if every 20 m window has a LiDAR kerb-rise read within 3 m and nothing would be cut; else the whole side is blank)]
         [--ground dir (kerbpcw 0.5 m LiDAR ground grids <x km>_<y km>.npz: a side whose kerb step lies mostly over 3 m from it is refused)]
     python3 kerbstate.py --known kerbs.geojson surface.geojson roads.geojson report.json [--pavement]
     python3 kerbstate.py --selftest
@@ -44,6 +46,7 @@ MIN_LEN = 4 * SMOOTH
 # 5/5 cut, OK lines 0/32; pack-1 OK 1/33. GSTEP from 10 cm: 6-9 cm rises inside the carriageway (resurfacing
 # joints, vehicle edges) stopped the walk on pack-1 OK 03 and 11. Uncovered or unjudged stretches are kept as drawn.
 GSTEP, GOFF, GSHARE, GWIN, GMERGE = (0.10, 0.35), 3.0, 0.5, 40.0, 10.0
+JW = 20.0   # H18 --judged window
 HIDE_MIN, HIDE_FROM, HIDE_TO = 60.0, 0.3, 0.7
 # H13 geometric end zone (MR1, 28 Nov 2026; --endzone E, 0 = off): the corner hook (about 2 % of joins) is the outline wrapping the lot splay near
 # the corner, so inside the last E m before each council kerb end the outline-offset points are ignored. The main-road line is the straight
@@ -52,6 +55,12 @@ HIDE_MIN, HIDE_FROM, HIDE_TO = 60.0, 0.3, 0.7
 # free end): the fit line misses the council end by over EZ_MISS m, or the fillet turns more than the council return's own turn + EZ_TURN deg.
 # A council point is never moved.
 EZ_FIT, EZ_STRAIGHT, EZ_MISS, EZ_TURN, EZ_RET = 30.0, 0.4, 1.5, 15.0, 15.0
+# H14 extend the council kerb along its own straight (MR1, --extend): where the council end lies more than EX_MISS m off the straight fit of the
+# main-road stretch 12..42 m behind it (the council kerb stops short of the main road, H13 lab), the kerb's end tangent is run on until it meets
+# the fit line (at most EX_RUN m, no street centreline crossed, not through the footpath surface), then a fillet of radius EX_R m (smaller if the
+# run is short) turns onto the fit line, which rejoins the old line 12 m from the end. The new piece is its own feature (piece "extension");
+# where the miss is EX_MISS m or less, or the extension is refused, the old line is kept unchanged (nothing is newly blanked). Council points never move.
+EX_MISS, EX_RUN, EX_R, EX_FROM, EX_PHI, EX_BLD = 1.5, 12.0, 6.0, 12.0, 160.0, 0.5   # EX_BLD: --buildings (Overture footprints, EPSG:7856 rings json)
 
 
 def parts(g):
@@ -83,8 +92,8 @@ def turning(pts):
 
 
 class World:
-    def __init__(self, kerbs, surface, roads, pavement=False, all_streets=False, tram=(), ground=None, endzone=0.0):
-        self.ground = ground; self.ez = endzone
+    def __init__(self, kerbs, surface, roads, pavement=False, all_streets=False, tram=(), ground=None, endzone=0.0, extend=False, buildings=(), judged=False):
+        self.why_ext = collections.Counter(); self.ground = ground; self.ez = endzone; self.ext = extend; self.judged = judged; self.BL = list(buildings); self.BT = STRtree(self.BL) if self.BL else None; self.last_ext = (None, None); self.last_orig = None
         self.tram = list(tram); self.TT = STRtree(self.tram) if self.tram else None
         self.KL = [p for g in kerbs for p in parts(g) if p.length > 0.5]; self.KT = STRtree(self.KL)
         U = shapely.unary_union([g.buffer(0) for g in surface])
@@ -169,7 +178,66 @@ class World:
             if isinstance(line, str):
                 return line
             G = LineString(line)
+        self.last_ext = (None, None); self.last_orig = line
+        if self.ext:
+            new, ex = self.extends(line, e1, e2, l1, l2)
+            if ex != (None, None):
+                r = self.check(LineString(new), new, l1, l2)
+                if not isinstance(r, str):
+                    self.last_ext = ex; return r
         return self.check(G, line, l1, l2)
+
+    def extends(self, line, e1, e2, l1, l2):
+        """H14: (line with the extension pieces in, (start piece, end piece), each (new piece, old line length it replaces) or None); an end that is refused keeps its old line"""
+        ex = [None, None]
+        for k, (e, li) in enumerate(((e1, l1), (e2, l2))):
+            g = LineString(line if k == 0 else line[::-1]); r = self.extend_one(g, np.asarray(e, float), li)
+            if r is not None:
+                line = r[0] if k == 0 else r[0][::-1]; ex[k] = (r[1], r[2])     # (new piece from the council end to where the old line rejoins, its length of old line replaced)
+        return line, tuple(ex)
+
+    def extend_one(self, g, e, li):
+        L = g.length
+        if L < EX_FROM + 20:
+            return None
+        pts = lambda a, b: np.array([g.interpolate(x).coords[0][:2] for x in np.arange(a, b + 1e-6, 1.0)])
+        S = pts(EX_FROM, min(EX_FROM + EZ_FIT, L - 6)); c, d, res = fit_line(S)
+        if res > EZ_STRAIGHT:
+            S = pts(EX_FROM, EX_FROM + 12.0); c, d, res = fit_line(S)
+        if d @ (e - c) < 0:
+            d = -d
+        if abs((e - c)[0] * d[1] - (e - c)[1] * d[0]) <= EX_MISS:
+            return None
+        t = self.end_dir(li, e); cr = t[0] * d[1] - t[1] * d[0]
+        if abs(cr) < 0.17:
+            self.why_ext["extension refused: end tangent parallel to the main road"] += 1; return None
+        s = ((c - e)[0] * d[1] - (c - e)[1] * d[0]) / cr
+        if not 0 < s <= EX_RUN:
+            self.why_ext["extension refused: the tangent meets the main road line %s" % ("behind the end" if s <= 0 else "over 12 m on")] += 1; return None
+        X = e + t * s; w = -d; phi = np.arccos(np.clip(t @ w, -1, 1))
+        if np.degrees(phi) > EX_PHI:
+            self.why_ext["extension refused: fillet turn over 160 deg"] += 1; return None
+        T = min(EX_R * np.tan(phi / 2), s); R = T / np.tan(phi / 2); A = X - t * T; F = X + w * T; Q = None; QL = LineString([tuple(c - d * 400), tuple(c + d * 400)])
+        for sq in np.arange(EX_FROM, min(EX_FROM + 18.0, L - 6), 1.0):          # the old line rejoins the fit line where it first lies on it (within 0.7 m)
+            q = np.asarray(g.interpolate(sq).coords[0][:2])
+            if QL.distance(Point(q)) <= 0.7 and (q - X) @ w >= T:
+                Q = q; EXs = sq; break
+        if Q is None:
+            self.why_ext["extension refused: no room for the fillet before the old line"] += 1; return None
+        sg = 1 if t[0] * w[1] - t[1] * w[0] > 0 else -1; C = A + sg * np.array([-t[1], t[0]]) * R
+        a0, a1 = np.arctan2(*(A - C)[::-1]), np.arctan2(*(F - C)[::-1]); da = (a1 - a0 + np.pi) % (2 * np.pi) - np.pi
+        arc = [C + R * np.array([np.cos(a0 + da * u), np.sin(a0 + da * u)]) for u in np.linspace(0, 1, 9)]
+        piece = [e] + ([] if np.hypot(*(A - e)) < 0.05 else [A]) + arc[1:] + [Q]
+        P = LineString([tuple(p) for p in piece])
+        if any(self.RL[i].intersects(shapely.ops.substring(P, min(0.5, P.length / 2), P.length)) for i in self.RT.query(P)):
+            self.why_ext["extension refused: crosses a street"] += 1; return None
+        if self.Uc.buffer(-1.0).intersects(P) == (self.road_out > 0):
+            self.why_ext["extension refused: runs through the footpath surface"] += 1; return None
+        if self.BT is not None and any(self.BL[i].distance(P) < EX_BLD for i in self.BT.query(P.buffer(EX_BLD))):
+            self.why_ext["extension refused: within 0.5 m of a building footprint"] += 1; return None
+        rest = shapely.ops.substring(g, EXs, L)
+        self.why_ext["extension drawn"] += 1
+        return [tuple(p) for p in piece] + [tuple(p[:2]) for p in rest.coords][1:], [tuple(p) for p in piece], EXs
 
     def endzones(self, line, e1, e2, l1, l2):
         """H13: replace the last ez m at each end by a tangent fillet from the council end onto the straight fit of the stretch behind it"""
@@ -275,6 +343,15 @@ class World:
             out.append((s, dq - e))
         return np.array(out).reshape(-1, 2)
 
+    def fully_judged(self, line):
+        """H18: every JW m window along the side holds a LiDAR kerb-rise read within GOFF m of the line, and nothing in it would be cut (so no
+        mid-side cut leaves a free end); a side that fails is left blank whole, junction to junction"""
+        G = LineString(line); o = self.rise_offsets(G); s, v = o[:, 0], o[:, 1]; ok = np.isfinite(v) & (np.abs(np.nan_to_num(v)) <= GOFF)
+        edges = list(np.arange(0, G.length - JW / 2, JW)) + [G.length + 1e-6]
+        if not all(ok[(s >= a) & (s < b)].any() for a, b in zip(edges[:-1], edges[1:])):
+            return "not fully judged by LiDAR (a 20 m window with no kerb-rise read within 3 m)"
+        return None if self.cut(line)[1] == 0 else "LiDAR cut would leave a free end"
+
     def cut(self, line):
         """the line's pieces after cutting every stretch the LiDAR kerb rise puts more than GOFF m off (pieces under MIN_LEN dropped)"""
         G = LineString(line); o = self.rise_offsets(G)
@@ -310,22 +387,35 @@ class World:
                 if isinstance(r, str):
                     why[r] += 1
                 else:
-                    why["drawn"] += 1; pieces = [r]
+                    if self.judged and self.ground is not None:
+                        bad = self.fully_judged(r)
+                        if bad:
+                            why[bad] += 1; why["m blank"] += round(LineString(r).length); continue
+                    why["drawn"] += 1; v0, v1 = A[k][1], A[(k + 1) % len(A)][1]; x0, x1 = self.last_ext; r0 = self.last_orig if (x0 or x1) else r
+                    pieces = [r0]                      # the LiDAR cut runs on the old line, as before; an extension is put back where its end survives (H14)
                     if self.ground is not None:
-                        pieces, cl = self.cut(r)
+                        pieces, cl = self.cut(r0)
                         if cl > 0:
                             why["sides cut where the LiDAR kerb rise is over 3 m off"] += 1; why["m cut"] += round(cl)
-                    out += [(p, A[k][1], A[(k + 1) % len(A)][1]) for p in pieces]
+                    for p in pieces:
+                        P = LineString(p); a, b = 0.0, P.length
+                        if x0 and np.hypot(*(np.asarray(p[0]) - np.asarray(r0[0]))) < 0.01 and P.length > x0[1] + 1:
+                            a = x0[1]; out.append((x0[0], v0, v1, "extension"))
+                        if x1 and np.hypot(*(np.asarray(p[-1]) - np.asarray(r0[-1]))) < 0.01 and P.length - a > x1[1] + 1:
+                            b = P.length - x1[1]; out.append((x1[0][::-1], v0, v1, "extension"))
+                        out.append(([tuple(q[:2]) for q in shapely.ops.substring(P, a, b).coords] if (a > 0 or b < P.length) else p, v0, v1))
+                    for q, n in self.why_ext.items():
+                        why[q] = n
         return out, why
 
 
 def to_feats(sides, road_name=None):
     from pyproj import Transformer
     t = Transformer.from_crs(7856, 7844, always_xy=True); F = []
-    for line, v0, v1 in sides:
+    for line, v0, v1, *kind in sides:
         ll = [t.transform(x, y) for x, y in line]; m = LineString(line).interpolate(0.5, normalized=True)
         F.append({"type": "Feature", "properties": {"id": "s12-%d-%d" % (round(m.x), round(m.y)), "len": round(LineString(line).length, 1),
-                  "v0": round(float(v0), 2), "v1": round(float(v1), 2)},
+                  "v0": round(float(v0), 2), "v1": round(float(v1), 2), **({"piece": "extension"} if kind else {})},
                   "geometry": {"type": "LineString", "coordinates": [[round(x, 8), round(y, 8)] for x, y in ll]}})
     F.sort(key=lambda f: f["properties"]["id"])
     return F
@@ -430,6 +520,25 @@ def selftest():
     k5 = LineString([(10, 60), (10, 10)])   # a kerb that stops square on the main road, no return: the fillet would turn 90 deg, refused
     sq, whyq = World([k5, k2], foot, roads, endzone=12).sides()
     assert not sq and whyq["end zone: fillet turns more than the council return"] == 1, whyq
+    # H14: a council kerb that stops 5.5 m short of the main-road line is run on along its own tangent to the line (own feature), a kerb already on it is untouched
+    foot8 = [Polygon([(8, 11), (92, 11), (92, 80), (90, 80), (90, 13), (10, 13), (10, 80), (8, 80)])]; k6 = LineString([(5, 60), (5, 14.5)])
+    base8 = World([k6, k2], foot8, roads).sides()[0]; w8 = World([k6, k2], foot8, roads, extend=True); got8 = w8.sides()[0]
+    xs = [g for g in got8 if len(g) == 4]
+    assert len(base8) == 1 and len(got8) == 2 and len(xs) == 1 and w8.why_ext["extension drawn"] == 1, (got8, w8.why_ext)
+    assert abs(xs[0][0][-1][0] - 5) < 1e-6 and abs(xs[0][0][-1][1] - 14.5) < 1e-6 and 5 < LineString(xs[0][0]).length < 14, "extension ends on the council point, stays short"
+    assert all(abs(p[0] - 5) < 0.01 or p[1] < 9.0 or p[0] > 5 for p in xs[0][0]) and min(p[1] for p in xs[0][0]) > 8.0, "extension runs down the kerb's tangent, then turns onto the line"
+    bld = [Polygon([(4, 9), (6, 9), (6, 11), (4, 11)])]          # a footprint on the extension's way: refused, the old line stays
+    wb = World([k6, k2], foot8, roads, extend=True, buildings=bld); gb = wb.sides()[0]
+    assert len(gb) == 1 and wb.why_ext["extension refused: within 0.5 m of a building footprint"] == 1, (gb, wb.why_ext)
+    w9 = World([k1, k2], foot, roads, extend=True); got9 = w9.sides()[0]
+    assert len(got9) == 1 and not w9.why_ext["extension drawn"], "a kerb that already meets the line is left as drawn"
+    # H18: fully judged sides only: a kerb rise at the line all along keeps the side, no ground at all or ground missing along the east half blanks it whole
+    assert len(World([k1, k2], foot, roads, ground=grid(10), judged=True).sides()[0]) == 1, "judged all along: kept"
+    wj = World([k1, k2], foot, roads, ground=kerbpcw.Ground("/nonexistent"), judged=True); gj, whyj = wj.sides()
+    assert not gj and whyj["not fully judged by LiDAR (a 20 m window with no kerb-rise read within 3 m)"] == 1, whyj
+    east = grid(10); ze = east.mem[(0, 0)].copy(); ze[:, int(50 / kerbpcw.RES):] = np.nan; east.mem[(0, 0)] = ze
+    assert not World([k1, k2], foot, roads, ground=east, judged=True).sides()[0], "ground missing on the east half: blank, not cut"
+    assert len(World([k1, k2], foot, roads, ground=east).sides()[0]) == 1, "without --judged the same side is kept as drawn"
     print("kerbstate selftest pass")
     return 0
 
@@ -438,7 +547,7 @@ def main(a):
     if a == ["--selftest"]:
         return selftest()
     pav = "--pavement" in a; alls = "--all-streets" in a
-    pos = [x for i, x in enumerate(a) if not x.startswith("--") and not (i and a[i - 1] in ("--why", "--tram", "--ground", "--endzone"))]
+    pos = [x for i, x in enumerate(a) if not x.startswith("--") and not (i and a[i - 1] in ("--why", "--tram", "--ground", "--endzone", "--buildings"))]
     rd = lambda fn: [shape(f["geometry"]) for f in read(fn)]
     roads = [(f["properties"], shape(f["geometry"])) for f in read(pos[2])]
     if a[0] == "--known":
@@ -449,7 +558,8 @@ def main(a):
         import kerbpcw
         gr = kerbpcw.Ground(a[a.index("--ground") + 1])
     ez = float(a[a.index("--endzone") + 1]) if "--endzone" in a else 0.0
-    w = World(rd(pos[0]), rd(pos[1]), roads, pav, alls, tram, gr, ez); got, why = w.sides()
+    w = World(rd(pos[0]), rd(pos[1]), roads, pav, alls, tram, gr, ez, "--extend" in a,
+              [Polygon(r) for r in json.load(open(a[a.index("--buildings") + 1]))] if "--buildings" in a else (), "--judged" in a); got, why = w.sides()
     F = to_feats(got); json.dump({"type": "FeatureCollection", "features": F}, open(pos[3], "w"))
     if "--why" in a:
         json.dump(dict(why), open(a[a.index("--why") + 1], "w"), indent=1)
