@@ -7,14 +7,14 @@ tools/mirror/kerbs-check.py can refuse the version:
         it) for over LANE_RUN m. A kerb crossing a lane mouth or turning a few metres into it is not a run along it.
 Every 1 km square a line touches must have lots, roads and footprints, or the guard fails (no input = not checked).
 
-    python3 kerbguard.py kerbs.geojson[.gz] lots_dir roads_dir buildings_dir out.json --official a.json[,b.json] [--zones zone_dir] [--drop kept.geojson.gz] [--lotclamp clamped.geojson.gz [--h2]]
+    python3 kerbguard.py kerbs.geojson[.gz] lots_dir roads_dir buildings_dir out.json --official a.json[,b.json] [--zones zone_dir] [--drop kept.geojson.gz] [--lotclamp clamped.geojson.gz [--h2 | --h3]]
     python3 kerbguard.py --selftest
 buildings_dir holds kerbgrid-run/bldall.py files <x>_<y>.json (km square numbers, lon/lat footprints).
 official: a line runs within OFF_D m of an official council kerb line for OFF_RUN m or more (it doubles the council kerb; 19 Nov
         2026, 102 lines doubled the City of Parramatta kerbs). --official names every council kerb file (lon/lat GeoJSON) for the
         version's area; "--official none" records that no council has kerbs there. kerbs-check.py refuses a guard without this check.
 --zones <dir> (or "none" for a place with no NSW zoning, e.g. Victoria; recorded in guards.json) adds the land-use and private-land guards of kerbland.py (zoning cells <x>_<y>.json; kerbs-check refuses a guard without them).
---lotclamp (H-L1, kerblotclamp.py, card MR2) writes the version with every traced kerb moved off the lot fronts (1.2 m clear, 3 m at most, refused pieces cut at a real return; official lines never touched); counts go in guards.json "lotclamp".
+--lotclamp (H-L1; --h2 = H-L2 pinned ends, lanes under 10 m left, blank to real ends; --h3 = H-L2 with refused runs left as traced, nothing cut, the rule MR2 pack2 tests; kerblotclamp.py, card MR2) writes the version with every traced kerb moved off the lot fronts (1.2 m clear, 3 m at most, refused pieces cut at a real return; official lines never touched); counts go in guards.json "lotclamp".
 --drop writes the version without the failing lines (whole lines only: a line is kept whole or left out, never cut).
 """
 import glob, gzip, json, os, sys
@@ -246,7 +246,7 @@ def main(a):
            "official_at": [[pt(i), v] for i, v in sorted(off.items())][:200],
            "result": "pass" if not (missing or roof or lane or off or offn is None or land or lotin or not zdir) else "fail"}
     if "--lotclamp" in a:   # H-L1 (card MR2): traced kerbs never on or inside a lot; moved pieces get lotclamp, refused pieces are cut
-        res["lotclamp"] = lotclamp_file(F, G, list(alllots.values()), list(allst.values()), a[a.index("--lotclamp") + 1], back, h2="--h2" in a)
+        res["lotclamp"] = lotclamp_file(F, G, list(alllots.values()), list(allst.values()), a[a.index("--lotclamp") + 1], back, soft="all" if "--h3" in a else False, h2=("--h2" in a or "--h3" in a))
     json.dump(res, open(a[4], "w"), indent=1)
     print(res["result"], json.dumps({k: res[k] for k in ("lines", "cells", "roof", "lane", "official", "land", "lot")}), "missing", len(missing))
     if "--drop" in a:
