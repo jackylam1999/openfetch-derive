@@ -7,7 +7,7 @@ tools/mirror/kerbs-check.py can refuse the version:
         it) for over LANE_RUN m. A kerb crossing a lane mouth or turning a few metres into it is not a run along it.
 Every 1 km square a line touches must have lots, roads and footprints, or the guard fails (no input = not checked).
 
-    python3 kerbguard.py kerbs.geojson[.gz] lots_dir roads_dir buildings_dir out.json --official a.json[,b.json] [--zones zone_dir] [--drop kept.geojson.gz] [--lotclamp clamped.geojson.gz]
+    python3 kerbguard.py kerbs.geojson[.gz] lots_dir roads_dir buildings_dir out.json --official a.json[,b.json] [--zones zone_dir] [--drop kept.geojson.gz] [--lotclamp clamped.geojson.gz [--h2]]
     python3 kerbguard.py --selftest
 buildings_dir holds kerbgrid-run/bldall.py files <x>_<y>.json (km square numbers, lon/lat footprints).
 official: a line runs within OFF_D m of an official council kerb line for OFF_RUN m or more (it doubles the council kerb; 19 Nov
@@ -166,10 +166,10 @@ def landuse(G, zdir, lots, cells):
     return kerbland.land_bad(G, polys), kerbland.lot_bad(G, lots)
 
 
-def lotclamp_file(F, G, lots, streets, out, back, soft=False):
+def lotclamp_file(F, G, lots, streets, out, back, soft=False, h2=False):
     """Run kerblotclamp.clamp_line on every traced (source == model) line and write the clamped version to out (lon/lat)."""
     import kerblotclamp as K
-    LT, ST = STRtree(lots), STRtree(streets)
+    LT, ST, GT = STRtree(lots), STRtree(streets), STRtree(G)
     nodes = K.junctions(streets); NT = STRtree(nodes) if nodes else None
     feats, st = [], dict(lines=len(F), moved_lines=0, moved_m=0.0, cut_lines=0, cut_m=0.0, unfixed_m=0.0, max_shift=0.0)
     for f, g in zip(F, G):
@@ -177,7 +177,8 @@ def lotclamp_file(F, G, lots, streets, out, back, soft=False):
         if pr.get("source") != "model":
             feats.append(f); continue
         ls, info = K.clamp_line(g, [lots[int(t)] for t in LT.query(g.buffer(45))], [streets[int(t)] for t in ST.query(g.buffer(70))],
-                                [nodes[int(t)] for t in NT.query(g.buffer(40))] if NT else [], True, soft)
+                                [nodes[int(t)] for t in NT.query(g.buffer(40))] if NT else [], True, soft, h2,
+                                [G[int(t)] for t in GT.query(g.buffer(3)) if G[int(t)] is not g] if h2 else ())
         if info["moved_m"]:
             st["moved_lines"] += 1; st["moved_m"] += info["moved_m"]; st["max_shift"] = max(st["max_shift"], info["shift"])
             pr.update(lotclamp=info["shift"], lotclamp_m=info["moved_m"])
@@ -245,7 +246,7 @@ def main(a):
            "official_at": [[pt(i), v] for i, v in sorted(off.items())][:200],
            "result": "pass" if not (missing or roof or lane or off or offn is None or land or lotin or not zdir) else "fail"}
     if "--lotclamp" in a:   # H-L1 (card MR2): traced kerbs never on or inside a lot; moved pieces get lotclamp, refused pieces are cut
-        res["lotclamp"] = lotclamp_file(F, G, list(alllots.values()), list(allst.values()), a[a.index("--lotclamp") + 1], back)
+        res["lotclamp"] = lotclamp_file(F, G, list(alllots.values()), list(allst.values()), a[a.index("--lotclamp") + 1], back, h2="--h2" in a)
     json.dump(res, open(a[4], "w"), indent=1)
     print(res["result"], json.dumps({k: res[k] for k in ("lines", "cells", "roof", "lane", "official", "land", "lot")}), "missing", len(missing))
     if "--drop" in a:

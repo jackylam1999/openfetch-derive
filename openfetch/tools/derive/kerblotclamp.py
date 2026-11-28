@@ -21,6 +21,7 @@ from shapely.ops import unary_union
 
 F, TAPER, MAXSHIFT, CL_MIN, ANCHOR, MIN_LEN, STEP = 1.2, 10.0, 3.0, 2.5, 15.0, 8.0, 1.0
 ROADLIKE_AREA = 20000.0
+CORRIDOR_MIN, CORNER_DEG = 10.0, 50.0
 
 
 def road_like(lot, centrelines):
@@ -62,10 +63,12 @@ def _need(P, land):
     return need, away, inside, dist
 
 
-def clamp_line(line, lots, centrelines, nodes, roadlike_cut=True, soft_narrow=False):
+def clamp_line(line, lots, centrelines, nodes, roadlike_cut=True, soft_narrow=False, h2=False, others=()):
     """soft_narrow: a run refused only for the 2.5 m centreline limit is left as traced (flagged) instead of cut.
     -> (list of LineStrings, info dict) for one traced line (metres).  lots: shapely polygons; centrelines: street LineStrings;
-    nodes: junction Points.  info: shift (max m), moved_m, cut (bool), refused (list of reasons)."""
+    nodes: junction Points.  h2 (H-L2): ends pinned (shift 0 at a line end), a corridor under CORRIDOR_MIN m between lot fronts is a lane
+    (no footpath fits: left as traced), and a refused run blanks the side from real end to real end (line end, corner return of 50 deg
+    or more, or a point within 3 m of another kerb line: `others`), never a cut 15 m short of a junction.  info: shift (max m), moved_m, cut (bool), refused (list of reasons)."""
     info = dict(shift=0.0, moved_m=0.0, cut=False, refused=[])
     box_ = line.buffer(40)
     near = [l for l in lots if l.intersects(box_)]
@@ -82,10 +85,21 @@ def clamp_line(line, lots, centrelines, nodes, roadlike_cut=True, soft_narrow=Fa
         return [line], info
     d = np.r_[0, np.cumsum(np.hypot(*np.diff(P, axis=0).T))]
     cl = [c for c in centrelines if c.distance(line) < 60]
+    P0 = P.copy()
+    exempt = np.zeros(n, bool)
+    if h2:
+        pin = np.clip(np.minimum(d, d[-1] - d) / TAPER, 0, 1)        # 0 at a line end, 1 from TAPER m in
+        for i in np.where(need > 0.05)[0][::4]:
+            if _corridor(P[i], cl, land) < CORRIDOR_MIN:
+                exempt[max(0, i - 4):i + 5] = True
+        if exempt.all():
+            return [line], info
     shift = np.zeros(n); sign = np.zeros(n)
     refuse = np.zeros(n, bool)
     for it in range(4):
         need, away, inside, dist = _need(P, land)
+        if h2:
+            need = np.where(exempt, 0.0, need)
         bad = need > 0.05
         if not bad.any():
             break
@@ -110,15 +124,16 @@ def clamp_line(line, lots, centrelines, nodes, roadlike_cut=True, soft_narrow=Fa
                 both = (np.clip(1 - np.abs(d[:, None] - d[pos][None, :]).min(1) / TAPER, 0, None) > 0) & \
                        (np.clip(1 - np.abs(d[:, None] - d[neg][None, :]).min(1) / TAPER, 0, None) > 0)
                 refuse |= both
+        if h2:
+            add = add * pin
         shift = np.maximum(shift, add)
         P = P + (add * sign)[:, None] * N
     moved = shift > 0.05
     need, away, inside, dist = _need(P, land)
     why = {}
-    why["still_in_lot"] = need > 0.25                     # still on or inside a lot after 4 passes
+    why["still_in_lot"] = (need > 0.25) & ~(exempt | ((np.minimum(d, d[-1] - d) < TAPER) if h2 else False))                    # still on or inside a lot after 4 passes
     why["over_3m"] = shift > MAXSHIFT
     why["both_sides"] = refuse.copy()
-    P0 = _dense(line)
     why["near_centreline"] = np.zeros(n, bool)       # the move itself brought the kerb within CL_MIN of a centreline
     for i in np.where(moved)[0]:
         new = min([c.distance(Point(P[i])) for c in cl] or [99.0]); old = min([c.distance(Point(P0[i])) for c in cl] or [99.0])
@@ -133,14 +148,14 @@ def clamp_line(line, lots, centrelines, nodes, roadlike_cut=True, soft_narrow=Fa
     for a, b in runs:
         if refuse[a:b + 1].any():
             rs = [k for k, w in why.items() if w[a:b + 1].any()]
-            if soft_narrow and rs == ["near_centreline"]:     # street too narrow to clear the lot: leave the kerb as traced, flag it
+            if soft_narrow == "all" or (soft_narrow and rs == ["near_centreline"]):     # street too narrow to clear the lot: leave the kerb as traced, flag it
                 P[a:b + 1] = P0[a:b + 1]; moved[a:b + 1] = False; info["unfixed_m"] = info.get("unfixed_m", 0.0) + (b - a + 1) * STEP
                 continue
             cutmask[a:b + 1] = True
             info["refused"].append((round(float(d[a])), round(float(d[b])), rs, round(float(shift[a:b + 1].max()), 1)))
     if cutmask.any():
         info["cut_core_m"] = round(float(cutmask.sum() * STEP), 1)
-        cutmask = _carry_back(cutmask, d, line, nodes)
+        cutmask = _real_ends(cutmask, d, P0, line, others) if h2 else _carry_back(cutmask, d, line, nodes)
         info["cut"] = True; info["cut_total_m"] = round(float(cutmask.sum() * STEP), 1)
     keep = ~cutmask
     mvmask = moved & keep
@@ -153,6 +168,49 @@ def clamp_line(line, lots, centrelines, nodes, roadlike_cut=True, soft_narrow=Fa
             if ls.length >= MIN_LEN or not cutmask.any():
                 out.append(ls)
     return out, info
+
+
+def _corridor(p, cl, land):
+    """Distance between the lot fronts either side of the street centreline through/nearest p (30 m cap each side)."""
+    pt = Point(p)
+    if not cl:
+        return 99.0
+    c = min(cl, key=lambda x: x.distance(pt)); q = c.interpolate(c.project(pt)).coords[0]
+    v = np.array([p[0] - q[0], p[1] - q[1]]); dq = np.hypot(*v)
+    if dq < 0.2:
+        return 99.0
+    u = v / dq; bd = land.boundary; w = 0.0
+    for sg in (1, -1):
+        x = LineString([q, (q[0] + sg * u[0] * 30, q[1] + sg * u[1] * 30)]).intersection(bd)
+        w += 30.0 if x.is_empty else min(Point(q).distance(g) for g in getattr(x, "geoms", [x]))
+    return w
+
+
+def _real_ends(cut, d, P0, line, others):
+    """H-L2: extend each cut run to the nearest real end each way: the line end, a corner return (turn of CORNER_DEG or more over 8 m
+    each side), or a point within 3 m of another kerb line."""
+    n = len(cut); anchor = np.zeros(n, bool); anchor[0] = anchor[-1] = True
+    for i in range(n):
+        a, b = max(0, i - 8), min(n - 1, i + 8)
+        v1, v2 = P0[i] - P0[a], P0[b] - P0[i]
+        if i > 0 and i < n - 1 and np.hypot(*v1) > 3 and np.hypot(*v2) > 3:
+            ang = np.degrees(np.arccos(np.clip(v1 @ v2 / np.hypot(*v1) / np.hypot(*v2), -1, 1)))
+            if ang >= CORNER_DEG:
+                anchor[i] = True
+    for o in others:
+        for e in (o.coords[0], o.coords[-1]):
+            pe = Point(e)
+            if line.distance(pe) <= 3.0:
+                anchor[int(np.argmin(np.hypot(*(P0 - np.array(e)[:2]).T)))] = True
+    out = cut.copy()
+    for a, b in _runs(cut):
+        i = a
+        while i > 0 and not anchor[i]:
+            i -= 1; out[i] = True
+        i = b
+        while i < n - 1 and not anchor[i]:
+            i += 1; out[i] = True
+    return out
 
 
 def _runs(mask):
