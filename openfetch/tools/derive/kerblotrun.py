@@ -107,13 +107,12 @@ def cut_mask(core, kind, n):
     for a, ln in core:
         w = min(CORNER_W, ln // 2 - 1)
         s, e = scan(kind, a + w, -1, n), scan(kind, a + ln - 1 - w, 1, n)
-        if s is None or e is None:
+        if s is None or e is None or s == e:   # no real end, or only one: nothing to stop at, the ring goes
             return None, []
-        for t in range((e - s) % n + 1):
+        for t in range(1, (e - s) % n):   # the two end samples themselves stay
             rem[(s + t) % n] = True
-        rem[s] = rem[e] = False
         ends += [(s, kind[s]), (e, kind[e])]
-    return rem, ends
+    return rem, [(i, k) for i, k in ends if not rem[i]]   # an end inside another run's cut is no end
 
 
 def pieces(g, rem, s):
