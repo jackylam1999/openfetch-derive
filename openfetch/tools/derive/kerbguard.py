@@ -7,7 +7,7 @@ tools/mirror/kerbs-check.py can refuse the version:
         it) for over LANE_RUN m. A kerb crossing a lane mouth or turning a few metres into it is not a run along it.
 Every 1 km square a line touches must have lots, roads and footprints, or the guard fails (no input = not checked).
 
-    python3 kerbguard.py kerbs.geojson[.gz] lots_dir roads_dir buildings_dir out.json --official a.json[,b.json] [--zones zone_dir] [--drop kept.geojson.gz] [--lotclamp clamped.geojson.gz [--h2 | --h3]] [--epsg 7855]
+    python3 kerbguard.py kerbs.geojson[.gz] lots_dir roads_dir buildings_dir out.json --official a.json[,b.json] [--zones zone_dir] [--drop kept.geojson.gz] [--lotclamp clamped.geojson.gz [--h2 | --h3]] [--lotrun cut.geojson.gz] [--epsg 7855]
     python3 kerbguard.py --selftest
 buildings_dir holds kerbgrid-run/bldall.py files <x>_<y>.json (km square numbers, lon/lat footprints).
 official: a line runs within OFF_D m of an official council kerb line for OFF_RUN m or more (it doubles the council kerb; 19 Nov
@@ -16,6 +16,7 @@ official: a line runs within OFF_D m of an official council kerb line for OFF_RU
 --zones <dir> (or "none" for a place with no NSW zoning, e.g. Victoria; recorded in guards.json) adds the land-use and private-land guards of kerbland.py (zoning cells <x>_<y>.json; kerbs-check refuses a guard without them).
 --lotclamp (H-L1; --h2 = H-L2 pinned ends, lanes under 10 m left, blank to real ends; --h3 = H-L2 with refused runs left as traced, nothing cut, the rule MR2 pack2 tests; kerblotclamp.py, card MR2) writes the version with every traced kerb moved off the lot fronts (1.2 m clear, 3 m at most, refused pieces cut at a real return; official lines never touched); counts go in guards.json "lotclamp".
         Council kerbs drawn as polygons (City of Melbourne kerb strips) count by their outlines. --epsg 7855 for Victoria (MGA 55 cells).
+--lotrun (card vic-lotrun; kerblotrun.py) writes the version with every traced run of 15 m or more ON a lot line (0.3 m) left out, cut back to real ends (corner returns, 50 deg; or within 3 m of another kerb); counts go in guards.json "lotrun", the per-line report beside the output as lotrun.json next to the output. Run the gates on the cut file: its own --lotrun must then cut 0 lines.
 --drop writes the version without the failing lines (whole lines only: a line is kept whole or left out, never cut).
 """
 import glob, gzip, json, os, sys
@@ -115,6 +116,8 @@ def selftest():
     fn2 = os.path.join(tempfile.mkdtemp(), "clamped.geojson.gz")
     st2 = lotclamp_file([feat(shallow), feat(deep)], [shallow, deep], lots, streets, fn2, lambda x, y: (x, y))
     assert st2["moved_lines"] == 1 and st2["cut_lines"] == 1 and 0 < st2["max_shift"] <= 3.0, st2
+    import kerblotrun
+    kerblotrun.selftest()
     print("kerbguard selftest pass")
     return 0
 
@@ -253,6 +256,10 @@ def main(a):
            "result": "pass" if not (missing or roof or lane or off or offn is None or land or lotin or not zdir) else "fail"}
     if "--lotclamp" in a:   # H-L1 (card MR2): traced kerbs never on or inside a lot; moved pieces get lotclamp, refused pieces are cut
         res["lotclamp"] = lotclamp_file(F, G, list(alllots.values()), list(allst.values()), a[a.index("--lotclamp") + 1], back, soft="all" if "--h3" in a else False, h2=("--h2" in a or "--h3" in a))
+    if "--lotrun" in a:   # card vic-lotrun: traced runs on a lot line (15 m or more) left out, cut back to real ends (kerblotrun.py)
+        import kerblotrun
+        res["lotrun"], rep = kerblotrun.lotrun_file(F, G, list(alllots.values()), a[a.index("--lotrun") + 1], back)
+        json.dump({"stats": res["lotrun"], "lines": rep}, open(os.path.join(os.path.dirname(a[a.index("--lotrun") + 1]), "lotrun.json"), "w"), indent=1)
     json.dump(res, open(a[4], "w"), indent=1)
     print(res["result"], json.dumps({k: res[k] for k in ("lines", "cells", "roof", "lane", "official", "land", "lot")}), "missing", len(missing))
     if "--drop" in a:

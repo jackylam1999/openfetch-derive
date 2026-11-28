@@ -1,14 +1,14 @@
 """Overture building footprints (OpenFetch own copy, tiles.openfetch.earth) per 1 km MGA 55 square for kerbguard.py: Vicmap building_polygon
 holds only 436 footprints over Brunswick and Coburg (19 Nov 2026), too few to guard roofs. kerbgrid-run/bldall.py for Victoria.
     python3 bld_overture.py cells.txt out_dir"""
-import json, math, gzip, subprocess, sys
+import json, math, gzip, os, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from pmtiles.reader import Reader
 import mapbox_vector_tile as mvt
 from pyproj import Transformer
 from shapely.geometry import Polygon, box
 from shapely.strtree import STRtree
-URL="https://tiles.openfetch.earth/au/2026-10-21.0/buildings.pmtiles"
+URL=os.environ.get("KERB_BLD_URL", "https://tiles.openfetch.earth/au/2026-11-18.0/buildings.pmtiles")   # 2026-10-21.0 was retired; the release is in au/catalog.json
 def get(off, ln):
     return subprocess.run(["curl","-s","-m","90","--retry","3","-r",f"{off}-{off+ln-1}",URL],capture_output=True,check=True).stdout
 R=Reader(get); z=14
