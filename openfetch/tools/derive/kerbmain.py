@@ -16,7 +16,7 @@ closed block rings. Here the rise walk MR1 already trusts to JUDGE a side (kerbs
             only when a fillet lands on it. End rule (lead, 2 Dec): a mid-block free end is closed onto a kerb within END_CLOSE m or the
             line is trimmed back to where its end would be a mouth end (a cross-street centreline within MOUTH_D that it points at, the
             last 6 m straight); nothing left: blank. Pieces meeting end to end are output as one line (parts property)
-  medians   a raised strip 0.8-8 m wide inside the carriageway on MED_RUN consecutive stations: both faces and rounded noses, one ring (road
+  medians   a raised strip 0.8-8 m wide inside the carriageway (both sides read at the station, strip >= 0.5 m inside each; H-A2c) on MED_RUN consecutive stations: both faces and rounded noses, one ring (road
             "median"), refused under MED_AREA m2 (kerbreview loop) or alongside an existing kerb
     python3 kerbmain.py out.geojson --roads roads.json|dir --ground grid_dir --kerbs kerbs.geojson[.gz] --box x0,y0,x1,y1 [--box ...]
         [--tram railways.json (NSW Railway layer 7)] [--buildings rings.json (EPSG:7856)] [--lots lots.json|dir] [--why why.json] [--ends open-ends.json] [--pieces pieces.geojson (before merging)] [--fh 2,4]
@@ -237,7 +237,9 @@ class Main:
     def medians(self, s, C, N, H, mid, dx, eL, eR):
         off = -(WALK + 6); per = []
         for j in range(len(s)):
-            lim_r = min(dx[1][j], eR[j] if np.isfinite(eR[j]) else 12.0); lim_l = min(dx[-1][j], eL[j] if np.isfinite(eL[j]) else 12.0)
+            if not (np.isfinite(eR[j]) and np.isfinite(eL[j])):
+                per.append([]); continue       # H-A2c: both sides read or no median (an unread side let the verge strip pass as one)
+            lim_r = min(dx[1][j], eR[j]); lim_l = min(dx[-1][j], eL[j])
             per.append([(a, b) for a, b in strips(H[j], off) if MED_W[0] <= b - a <= MED_W[1] and a > -lim_l + 0.5 and b < lim_r - 0.5])
         out, open_ = [], []
         for j in range(len(s)):
@@ -590,6 +592,14 @@ def selftest():
     wd = Main(dv, g, [], bx); md = wd.build()
     assert sum(1 for p in wd.pieces if p["road"] == "median") == 4 and wd.why["median opening closed by a nose"] == 2, (wd.why, [p["road"] for p in wd.pieces])
     assert sum(1 for m in md if m["road"] == "median") == 2 and not any(m["P"][0] == m["P"][-1] for m in md), "two median outlines, no extra ring"
+    # H-A2c: south kerb gone (no read on the median's side): the median is not drawn (it was the verge strip behind an unread kerb)
+    def ground_nos():
+        g = ground()
+        for k in g.mem:
+            g.mem[k] = np.where(np.meshgrid(c, c)[1] + k[1] * 1000 < -6.9, 0.0, g.mem[k]).astype(np.float32)
+        return g
+    wn = Main(roads, ground_nos(), [], bx); wn.build()
+    assert not [p for p in wn.pieces if p["road"] == "median"], ("median with one side unread", wn.why)
     # a motorway (fh 1) with the same kerbs: no line, not even with --fh 1,6 (barriers, not kerbs); fh 5 drawn only when asked (--fh 2,6)
     mw = [(dict(p, functionhierarchy=1), g) for p, g in roads[:1]]
     assert not Main(mw, ground(), [], bx).build() and not Main(mw, ground(), [], bx, fh=(1, 6)).build(), "motorway drawn"
