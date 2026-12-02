@@ -80,8 +80,10 @@ MC_FH, MC_ANG, MC_OVER, MC_HW = int(os.environ.get("KERBMAIN_MC_FH", 7)), 45.0, 
 # (default MC_HW when unread) is cut out, so each piece ends at the cross street's kerb line (pack v13 28: a line straight across a
 # side-street mouth mid-line; Jacky: kerbs return into lane mouths, never across). env KERBMAIN_MC_FH: lab A/B only (9 adds driveways/lanes).
 MAIN_FH, CROSS_FH = (2, 4), (2, 6)   # fh 1 (motorways): barriers, not kerbs (H-A2b, 2 Dec 2026)
-if os.environ.get("KERBMAIN_GSTEP_LO"):                       # lab A/B only (low-kerb hypothesis, 2 Dec 2026)
-    ks.GSTEP = (float(os.environ["KERBMAIN_GSTEP_LO"]), ks.GSTEP[1])
+STEP_LO = float(os.environ.get("KERBMAIN_GSTEP_LO", 0.07))
+# H-A2r (2 Dec 2026): a main-road kerb rise from 7 cm (kerbstate GSTEP 10 cm stays for MR1). 22 % of North Sydney + CBD side-stations had no
+# 10 cm rise in reach (median range 0.09 m: worn, low or blurred kerbs). Known-answer (council hidden): 33.4 -> 54.0 km, added 83 % <= 1 m,
+# 14 % 1-3, 2.7 % > 3 (6 cm: 61.7 km, the extra 85/11/4 %, not taken). env KERBMAIN_GSTEP_LO: lab A/B only.
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 
@@ -114,7 +116,7 @@ def walk(H, dx):
     """(e, strip faces) on one side's profile H; dx = distance to the first other street centreline crossed"""
     i0 = None; near = None
     while True:
-        i = ks.first_rise(H, i0)
+        i = ks.first_rise(H, i0, lo=STEP_LO)
         if i is None or i * DT > dx:
             return (near if near is not None and dx < len(H) * DT else np.nan), None
         k = fall_back(H, i)
@@ -130,7 +132,7 @@ def strips(H, off):
     out = []; i = 4
     while i < len(H) - 10:
         lo, hi = H[i - 4:i], H[i + 2:i + 6]
-        if np.isfinite(lo).sum() >= 2 and np.isfinite(hi).sum() >= 2 and ks.GSTEP[0] <= np.nanmedian(hi) - np.nanmedian(lo) <= ks.GSTEP[1]:
+        if np.isfinite(lo).sum() >= 2 and np.isfinite(hi).sum() >= 2 and STEP_LO <= np.nanmedian(hi) - np.nanmedian(lo) <= ks.GSTEP[1]:
             k = fall_back(H, i)
             if k is not None:
                 out.append((off + face(H, i), off + face(H, k, False))); i = k + 4; continue
@@ -862,6 +864,10 @@ def selftest():
     got = wf.mouth_trim([dict(P=[(40.0, 6.75), (70.0, 6.75), (100.0, 6.75)], road="main")])
     assert 95.5 < max(x for x, y in got[0]["P"]) <= 96.01, ("H-A2p mouth trim", got[0]["P"][-1])
     got = wf.mouth_trim([dict(P=[(40.0, 6.75), (95.0, 6.75)], road="main")]); assert got[0]["P"][-1] == (95.0, 6.75), "H-A2p: an end short of the mouth stays"
+    # H-A2r: an 8 cm kerb 5 m out is read (kerbstate's 10 cm would not see it); a 5 cm ripple is not a kerb
+    tt = np.arange(0, WALK + 1e-9, DT); h8 = np.where(tt >= 5.0, 0.08, 0.0); h5 = np.where(tt >= 5.0, 0.05, 0.0)
+    assert abs(walk(h8, np.inf)[0] - 5.0) < 0.6 and not np.isfinite(walk(h5, np.inf)[0]), ("H-A2r low kerb", walk(h8, np.inf)[0], walk(h5, np.inf)[0])
+    assert ks.first_rise(h8) is None, "kerbstate (MR1) keeps its 10 cm step"
     # H-A2q: a north-side line straight across the side-street mouth (pack v13 28) is cut into two pieces ending at the side street's kerbs x 96 / 104
     got = wf.mouth_cut([dict(P=[(40.0, 6.75), (160.0, 6.75)], road="main")])
     assert len(got) == 2 and 95.5 < max(x for x, y in got[0]["P"]) <= 96.01 and 103.99 <= min(x for x, y in got[1]["P"]) < 104.5, ("H-A2q mouth cut", [g["P"] for g in got])
