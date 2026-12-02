@@ -69,11 +69,16 @@ EXT_MAX, EXT_TOL, EXT_BAD = float(os.environ.get("KERBMAIN_EXT_MAX", 40.0)), 1.5
 # lot, or when more than EXT_BAD of the ground reads on the way put the kerb more than EXT_TOL m off the carried offset. Ends that cannot
 # reach a mouth go to the trim/blank rule as before. EXT_MAX 0 = off.
 MT_MARG, MT_ANG, MT_D, MT_AT, MT_MAX = 2.0, 45.0, 20.0, (6, 9, 12, 15, 18, 21, 24), 25.0
+MT_CLEAR = float(os.environ.get("KERBMAIN_MT_CLEAR", 4.0))
 # H-A2p (2 Dec 2026): an end inside a cross street's carriageway is trimmed back to that street's own kerb line. For each free end: cross
 # centrelines (fh <= 7) within MT_D m at >= MT_ANG deg to the end heading; hw = median LiDAR half-width of the cross street on the end's side,
 # read 6-24 m along it each way (the direction with more reads); an end nearer the cross centreline than hw - MT_MARG is cut back until it is
 # hw away (at most MT_MAX m). Pack v12 09/29 and C-B ends that ran to the middle of side-street mouths; the line's own reads carry on across
 # a mouth because the cross street rises to its crown, so a walk read or a rise behind the line cannot see it (both measured, both failed).
+# H-A2s (2 Dec 2026, replaces 'cut while d < hw - MT_MARG, back to hw'): the kerb RETURN starts before the cross kerb line, so an end cut to
+# hw still ran 3-5 m into the corner (pack v14 23/37/38). Any end with d < hw + MT_CLEAR is cut back to hw + MT_CLEAR, and H-A2q cuts the same
+# clearance. Known-answer (v15 ends): MT_CLEAR 4 fixes 26 of 41 ends whose tip leaves the council kerb, costs 722 m over 393 good ends
+# (1.8 m each; an end a little short of the corner reads fine); 3 m: 16/41, 491 m; 5 m: 28/41, 978 m. env KERBMAIN_MT_CLEAR: lab only.
 MC_FH, MC_ANG, MC_OVER, MC_HW = int(os.environ.get("KERBMAIN_MC_FH", 7)), 45.0, 5.0, 3.0
 # H-A2q (2 Dec 2026): a line that a street centreline (fh <= MC_FH) crosses at >= MC_ANG deg, the centreline running on >= MC_OVER m past
 # the crossing both ways, runs across that street's mouth: the stretch nearer that centreline than its measured half-width on each side
@@ -666,14 +671,14 @@ def _mouth_trim(self, out):
             if abs(unit(b - a) @ t0) >= np.cos(np.radians(MT_ANG)):
                 continue
             hw = self._cross_hw(W, q, P0)
-            if hw is not None and d < hw - MT_MARG and (worst is None or d - hw < worst[0]):
+            if hw is not None and d < hw + MT_CLEAR and (worst is None or d - hw < worst[0]):
                 worst = (d - hw, W, hw)
         if worst is None:
             continue
         _, W, hw = worst; cut = None
         for dd in np.arange(0.5, min(MT_MAX, L.length - STUB_MIN) + 1e-9, 0.5):
             sub = shapely.ops.substring(L, 0, L.length - dd) if k == -1 else shapely.ops.substring(L, dd, L.length)
-            if W.distance(Point(sub.coords[k])) >= hw:
+            if W.distance(Point(sub.coords[k])) >= hw + MT_CLEAR:
                 cut = sub; break
         if cut is None:
             why["mouth trim: end inside a cross street, left (no cut within 25 m)"] += 1; continue
@@ -749,9 +754,9 @@ def _mouth_cut(self, out):
                 for sg in (1, -1):
                     Ps = np.array(L.interpolate(min(max(s + sg * 3, 0), L.length)).coords[0][:2]); h = self._cross_hw(W, q, Ps); hws[sg] = h if h is not None else MC_HW
                 a = s; b = s
-                while a > 0 and W.distance(L.interpolate(a)) < hws[-1]:
+                while a > 0 and W.distance(L.interpolate(a)) < hws[-1] + MT_CLEAR:
                     a -= 0.5
-                while b < L.length and W.distance(L.interpolate(b)) < hws[1]:
+                while b < L.length and W.distance(L.interpolate(b)) < hws[1] + MT_CLEAR:
                     b += 0.5
                 bad.append((max(a, 0), min(b, L.length)))
         if not bad:
@@ -862,15 +867,15 @@ def selftest():
     # H-A2p: a north-side line run on to the side street's centreline (pack v12 09/29) is cut back to the side street's kerb x 96; one stopping
     # at x 95 is left alone; the median-side south line is untouched
     got = wf.mouth_trim([dict(P=[(40.0, 6.75), (70.0, 6.75), (100.0, 6.75)], road="main")])
-    assert 95.5 < max(x for x, y in got[0]["P"]) <= 96.01, ("H-A2p mouth trim", got[0]["P"][-1])
-    got = wf.mouth_trim([dict(P=[(40.0, 6.75), (95.0, 6.75)], road="main")]); assert got[0]["P"][-1] == (95.0, 6.75), "H-A2p: an end short of the mouth stays"
+    assert 91.5 < max(x for x, y in got[0]["P"]) <= 92.01, ("H-A2p/s mouth trim to the return start", got[0]["P"][-1])
+    got = wf.mouth_trim([dict(P=[(40.0, 6.75), (91.0, 6.75)], road="main")]); assert got[0]["P"][-1] == (91.0, 6.75), "H-A2p: an end short of the return stays"
     # H-A2r: an 8 cm kerb 5 m out is read (kerbstate's 10 cm would not see it); a 5 cm ripple is not a kerb
     tt = np.arange(0, WALK + 1e-9, DT); h8 = np.where(tt >= 5.0, 0.08, 0.0); h5 = np.where(tt >= 5.0, 0.05, 0.0)
     assert abs(walk(h8, np.inf)[0] - 5.0) < 0.6 and not np.isfinite(walk(h5, np.inf)[0]), ("H-A2r low kerb", walk(h8, np.inf)[0], walk(h5, np.inf)[0])
     assert ks.first_rise(h8) is None, "kerbstate (MR1) keeps its 10 cm step"
     # H-A2q: a north-side line straight across the side-street mouth (pack v13 28) is cut into two pieces ending at the side street's kerbs x 96 / 104
     got = wf.mouth_cut([dict(P=[(40.0, 6.75), (160.0, 6.75)], road="main")])
-    assert len(got) == 2 and 95.5 < max(x for x, y in got[0]["P"]) <= 96.01 and 103.99 <= min(x for x, y in got[1]["P"]) < 104.5, ("H-A2q mouth cut", [g["P"] for g in got])
+    assert len(got) == 2 and 91.5 < max(x for x, y in got[0]["P"]) <= 92.01 and 107.99 <= min(x for x, y in got[1]["P"]) < 108.5, ("H-A2q mouth cut", [g["P"] for g in got])
     got = wf.mouth_cut([dict(P=[(40.0, -6.75), (160.0, -6.75)], road="main")]); assert len(got) == 1, "H-A2q: the south side (no street through it) stays whole"
     def ground_round():                                   # the corner kerb returns curve from x 92 / 108 (no main reads there) onto x 96 / 104 at y 11
         g = ground()
