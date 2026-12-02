@@ -11,7 +11,10 @@ closed block rings. Here the rise walk MR1 already trusts to JUDGE a side (kerbs
   guards    per read: within LOT_FRONT_D of a lot boundary (the lot front, H-A2d) is no read; per station (the stretch is dropped, the rest re-qualifies): light rail within TRAM_D (George St), an existing kerb alongside within
             ALONG_D, crossing an existing kerb; per piece (refused whole): within BLD_D of a building, LOT_SHARE or more inside private lots, loops
   jogs      two pieces on one side, gap <= JOG_GAP m, no street (fh 1-7) between on that side (one meeting from the other side does not count, H-A2e), nothing alongside: a straight taper (road "join")
-  ends      each free end is closed by a tangent cubic fillet (road "join", <= END_R m) onto an existing kerb or another new line that crosses no
+  ends      (H-A2g) a fillet turns < FIL_MAXTURN deg in all on a radius >= FIL_RMIN m, else the side ends straight; a stub is a target only when
+            its far end is on a kerb; median ends are closed only by a nose (never a fillet or jog across a junction); a street meeting the own
+            street from the other side is no mouth; beside a motorway (F1_D) a read needs JMIN reads in both 20 m neighbours.
+            each free end is closed by a tangent cubic fillet (road "join", <= END_R m) onto an existing kerb or another new line that crosses no
             centreline, kerb or building; the first STUB_L m of every cross street (fh 2-6) are walked too and a stub (road "stub") is kept
             only when a fillet lands on it. End rule (lead, 2 Dec): a mid-block free end is closed onto a kerb within END_CLOSE m or the
             line is trimmed back to where its end would be a mouth end (a cross-street centreline within MOUTH_D that it points at, the
@@ -44,6 +47,9 @@ MED_W, MED_RUN, LEVEL, MED_AREA = (0.8, 8.0), 5, 0.10, 30.0
 FOLD_MIN = 2.5   # kerbreview FOLD_D: two faces of one outline nearer than this read as a fold or dup (hard flags), so a drawn median outline
                  # (ring or nose) needs this width, and two new lines this close are one too many whichever way they face (A2 G3, 2 Dec 2026)
 STUB_MIN, STUB_READS, FIL_TURN = 6.0, 4, 150.0
+FIL_MAXTURN, FIL_RMIN, ON_KERB = 100.0, 3.0, 0.5   # H-A2g: a fillet turns < 100 deg in all (S-bends count twice) on a radius >= 3 m; a stub is
+                                                  # used only when its far end lies on a kerb or a new side within 0.5 m
+F1_D = 15.0   # H-A2g: a read within this of a motorway centreline needs JMIN reads in both 20 m neighbours (the batter beside fh 1)
 MAIN_FH, CROSS_FH = (2, 4), (2, 6)   # fh 1 (motorways): barriers, not kerbs (H-A2b, 2 Dec 2026)
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
@@ -121,6 +127,14 @@ def bezier(P0, t0, P1, t1):
     return (1 - u) ** 3 * c[0] + 3 * (1 - u) ** 2 * u * c[1] + 3 * (1 - u) * u ** 2 * c[2] + u ** 3 * c[3]
 
 
+def smooth(B, t0, t1):
+    """H-A2g: total turning (incl. the turn off the side and onto the target) < FIL_MAXTURN and smallest radius >= FIL_RMIN"""
+    P = np.vstack([B[0] - t0, B, B[-1] + t1]); a, b, c = P[:-2], P[1:-1], P[2:]
+    ar = np.abs((b - a)[:, 0] * (c - a)[:, 1] - (b - a)[:, 1] * (c - a)[:, 0]) / 2
+    R = np.hypot(*(b - a).T) * np.hypot(*(c - b).T) * np.hypot(*(c - a).T) / (4 * np.maximum(ar, 1e-12))
+    return ks.turning(P)[2] < FIL_MAXTURN and R.min() >= FIL_RMIN
+
+
 def unit(v):
     return v / max(np.hypot(*v), 1e-9)
 
@@ -138,6 +152,7 @@ class Main:
         self.tram = list(tram); self.TT = STRtree(self.tram) if self.tram else None
         self.BL = list(buildings); self.BT = STRtree(self.BL) if self.BL else None
         self.LL = list(lots); self.LT = STRtree(self.LL) if self.LL else None
+        F1 = [q for p, g in roads if int(p.get("functionhierarchy", 9)) == 1 for q in ks.parts(g)]; self.F1T = STRtree(F1) if F1 else None
         self.LB = [q for g in self.LL for q in ks.parts(g.boundary)]; self.LBT = STRtree(self.LB) if self.LB else None
         self.chains = self._chains(st, lambda f: fh[0] <= f <= fh[1]); self.cross = self._chains(st, lambda f: CROSS_FH[0] <= f <= CROSS_FH[1], clip=False)
 
@@ -228,6 +243,13 @@ class Main:
             near = np.unique(self.LBT.query(shapely.points(R), predicate="dwithin", distance=LOT_FRONT_D)[0])
             keep[r[near]] = False; self.why[f"{tag} read dropped: within {LOT_FRONT_D:g} m of a lot boundary"] += len(near)
         keep &= np.abs(np.nan_to_num(e - roll(np.where(keep, e, np.nan), MED_N), nan=99)) <= MED_TOL
+        if self.F1T is not None and keep.any():          # H-A2g: beside a motorway a read needs JMIN reads in both 20 m neighbours (batter edges)
+            r = np.flatnonzero(keep); R = C[r] + sg * N[r] * e[r][:, None]; sk = s[keep]; drop = []
+            for i in np.unique(self.F1T.query(shapely.points(R), predicate="dwithin", distance=F1_D)[0]):
+                j = r[i]
+                if ((sk >= s[j] - JW) & (sk < s[j] - 0.5)).sum() < JMIN or ((sk > s[j] + 0.5) & (sk <= s[j] + JW)).sum() < JMIN:
+                    drop.append(j)
+            keep[drop] = False; self.why[f"{tag} read dropped: beside a motorway without reads in both 20 m neighbours"] += len(drop)
         out = []
         for r in runs(s, keep, lmin=lmin, nmin=nmin, win=win):
             k = np.zeros(len(s), bool); k[r] = True; P = self.place(s, C, N, e, sg, k); why = self.guard_pts(P, existing, ET)
@@ -349,7 +371,10 @@ class Main:
             ch = P1 - P0; d = np.hypot(*ch)
             if d > END_R or d < 0.3 or ch @ t0 <= 0 or ch @ t1 <= 0 or np.degrees(np.arccos(np.clip(t0 @ t1, -1, 1))) > FIL_TURN:
                 continue
-            B = bezier(P0, t0, P1, t1); F = LineString(B); core = shapely.ops.substring(F, 0.3, F.length - 0.3)
+            B = bezier(P0, t0, P1, t1)
+            if not smooth(B, t0, t1):
+                continue
+            F = LineString(B); core = shapely.ops.substring(F, 0.3, F.length - 0.3)
             if not F.is_simple or len(self.WT.query(F, predicate="intersects")) or any(o.intersects(core) for o in others):
                 continue
             if self.BT is not None and len(self.BT.query(F, predicate="intersects")):
@@ -375,7 +400,7 @@ class Main:
             B = (1 - u) ** 3 * c[0] + 3 * (1 - u) ** 2 * u * c[1] + 3 * (1 - u) * u ** 2 * c[2] + u ** 3 * c[3]; F = LineString(B)
             if not F.is_simple or len(self.WT.query(F, predicate="intersects")) or (self.KL and len(STRtree(self.KL).query(F, predicate="intersects"))):
                 self.why["median nose refused: crosses a street or kerb"] += 1; continue
-            joins.append(dict(P=[tuple(x) for x in B], road="join")); closed |= {(id(m), k), (id(o), kk)}; self.why["median opening closed by a nose"] += 1
+            joins.append(dict(P=[tuple(x) for x in B], road="nose")); closed |= {(id(m), k), (id(o), kk)}; self.why["median opening closed by a nose"] += 1
 
     def on_side(self, W, seg, m, reach=15.0):
         """does street W reach the side m is on near seg (H-A2e)? a side street meeting the chain from the other side, or ending on the
@@ -393,7 +418,7 @@ class Main:
         closed = set()
         for G_ in {id(m["G"]): m["G"] for m in mains}.values():          # jogs: same chain, same side, gap <= JOG_GAP, no street between
             for sg in (1, -1):
-                ps = sorted([m for m in mains if m["G"] is G_ and m["sg"] == sg], key=lambda m: m["s"][0])
+                ps = sorted([m for m in mains if m["G"] is G_ and m["sg"] == sg and m["road"] != "median"], key=lambda m: m["s"][0])   # H-A2g: no median jog
                 for a, b in zip(ps, ps[1:]):
                     if b["s"][0] - a["s"][-1] > JOG_GAP:
                         continue
@@ -408,13 +433,18 @@ class Main:
                     joins.append(dict(P=list(T.coords), road="join")); closed |= {(id(a), -1), (id(b), 0)}; why["jog joined"] += 1
         new_lines = lambda: [LineString(m["P"]) for m in mains] + [LineString(j["P"]) for j in joins]
         stubs = self.stubs(self.KL + new_lines()); used_stub = set()
+        onk = self.KL + [LineString(m["P"]) for m in mains if m["road"] == "main"]; OT = STRtree(onk) if onk else None
+        stub_ok = [OT is not None and len(OT.query(Point(o["P"][-1]), predicate="dwithin", distance=ON_KERB)) > 0 for o in stubs]   # far end on a kerb
+        why["stub refused: far end not on a kerb"] = stub_ok.count(False)
         self.noses(mains, joins, closed)
         ends = [(m, k) for m in mains for k in (0, -1) if (id(m), k) not in closed]
         for m, k in ends:
             if (id(m), k) in closed:
                 continue
+            if m["road"] == "median":
+                why["median end left straight (closed only by a nose)"] += 1; continue          # H-A2g: never across a junction or a slip lane
             P = np.asarray(m["P"]); P0 = P[k]; t0 = unit(P0 - (P[min(2, len(P) - 1)] if k == 0 else P[max(-3, -len(P))]))
-            allL = [(L, ("kerb", i)) for i, L in enumerate(self.KL)] + [(LineString(o["P"]), ("new", id(o))) for o in mains if o is not m] + [(LineString(o["P"]), ("stub", i)) for i, o in enumerate(stubs)]
+            allL = [(L, ("kerb", i)) for i, L in enumerate(self.KL)] + [(LineString(o["P"]), ("new", id(o))) for o in mains if o is not m and o["road"] != "median"] + [(LineString(o["P"]), ("stub", i)) for i, o in enumerate(stubs) if stub_ok[i]]
             near = [(L, tag) for L, tag in allL if L.distance(Point(P0)) <= END_R]
             others = [L for L, tag in allL if L.distance(Point(P0)) <= END_R + 15] + [LineString(m["P"])] + [LineString(j["P"]) for j in joins]
             best = None
@@ -444,14 +474,23 @@ class Main:
         P = np.asarray(L.coords); P0 = P[k]; t0 = unit(P0 - (P[min(3, len(P) - 1)] if k == 0 else P[max(-4, -len(P))]))
         if self.area.boundary.distance(Point(P0)) <= EDGE_D:
             return "box edge"
+        cand, own = [], None
         for j in self.WT.query(Point(P0).buffer(MOUTH_D)):
             W = self.WG[j]; d = W.distance(Point(P0))
             if d > MOUTH_D:
                 continue
             q = W.project(Point(P0)); a = np.array(W.interpolate(max(q - 1, 0)).coords[0][:2]); b = np.array(W.interpolate(min(q + 1, W.length)).coords[0][:2])
             if abs(unit(b - a) @ t0) >= np.cos(np.radians(ALONG_ANG)):
-                continue                                              # the line's own street (runs alongside it)
-            c = np.array(W.interpolate(q).coords[0][:2])
+                if own is None or d < own[0]:
+                    own = (d, np.array(W.interpolate(q).coords[0][:2]), unit(b - a))   # the line's own street (runs alongside it)
+                continue
+            cand.append((W, d, np.array(W.interpolate(q).coords[0][:2])))
+        for W, d, c in cand:
+            if own is not None and d >= 0.5:              # H-A2e/g: a street meeting the own street from the other side is no mouth for this end
+                sd = lambda x: (own[2][0] * (x[1] - own[1][1]) - own[2][1] * (x[0] - own[1][0]))
+                me = np.sign(sd(P0)); pts = [x for g in ks.parts(W.intersection(Point(P0).buffer(MOUTH_D + 5))) for x in getattr(g, "coords", [])]
+                if not any(np.sign(sd(x)) == me and abs(sd(x)) > 0.5 for x in pts):
+                    continue
             if d < 0.5 or unit(c - P0) @ t0 >= 0.5:
                 return "mouth"
         return "mid-block"
@@ -581,9 +620,24 @@ def selftest():
     assert len(north) == 2 and all(max(abs(y - 6.75) for x, y in L.coords) < 0.4 for L in north), ("mouth splits the north side", why)
     assert max(x for L in north for x, y in L.coords if x < 100) < 96.5 and min(x for L in north for x, y in L.coords if x > 100) > 103.5, "no line across the mouth"
     assert len(med) == 1 and Polygon(med[0]["P"]).area > 30 and abs(Polygon(med[0]["P"]).centroid.y + 1.7) < 0.4, ("median ring", why)
-    assert why["end closed onto stub"] == 2 and why["stubs kept (close a corner)"] == 2 and why["open end before end rule: mouth"] == 0, why
-    # end rule: the stub tops are mid-block ends with no kerb within 1.5 m, so both corners are trimmed back to the mouth (straight ends)
-    assert why["open end before end rule: mid-block"] == 2 and why["end rule: trimmed back to a mouth"] == 2 and why["open end: mouth"] == 2 and not why["open end: mid-block"], why
+    # H-A2g: the stub tops are on no kerb, so no fillet + stub (the old corner curl): the north side ends straight at the mouth
+    assert not why["end closed onto stub"] and why["stub refused: far end not on a kerb"] == 2 and why["open end: mouth"] == 2 and not why["open end: mid-block"], why
+    # H-A2g fillets: a 90 deg corner onto a side-street kerb (radius ~4 m) is kept; a sharp S-bend onto a parallel kerb 6 m across (the v6 hooks turned 108-192 deg), or a corner tighter than
+    # 3 m, is not; the side street's own kerbs from y 11 get both corners closed
+    wf = Main(roads, ground(), [], bx); t0 = np.array([1.0, 0.0])
+    assert wf.fillet(np.array([-40.0, 50.0]), t0, LineString([(-36, 54), (-36, 80)]), []) is not None, "corner fillet"
+    assert wf.fillet(np.array([-40.0, 50.0]), t0, LineString([(-36, 56), (-35, 56)]), []) is None, "S-bend onto a parallel kerb"
+    assert wf.fillet(np.array([-40.0, 50.0]), t0, LineString([(-39, 51), (-39, 80)]), []) is None, "corner under 3 m radius"
+    def ground_round():                                   # the corner kerb returns curve from x 92 / 108 (no main reads there) onto x 96 / 104 at y 11
+        g = ground()
+        for k in g.mem:
+            X, Y = np.meshgrid(k[0] * 1000 + c, k[1] * 1000 + c); g.mem[k] = np.where((np.abs(X - 100) < 8) & (Y > 0) & (Y < 11), 0.0, g.mem[k]).astype(np.float32)
+        return g
+    wk = Main(roads, ground_round(), [LineString([(96, 11), (96, 90)]), LineString([(104, 11), (104, 90)])], bx); wk.build(); wk = wk.why
+    assert wk["end closed onto kerb"] == 2 and not wk["open end: mouth"], wk
+    # H-A2g end kind: a street meeting the road from the SOUTH is no mouth for a north-side end; one from the north is
+    wsk = Main(roads[:1] + [({"OBJECTID": 3, "functionhierarchy": 6, "roadontype": 1, "roadnameoid": 3}, LineString([(100, 0), (100, -90)]))], ground(), [], bx)
+    assert wsk.end_kind(LineString([(60, 6.75), (95, 6.75)]), -1) == "mid-block" and Main(roads, ground(), [], bx).end_kind(LineString([(60, 6.75), (95, 6.75)]), -1) == "mouth"
     for m in run.merged:
         if m["road"] == "main" and m["P"][0][1] > 0:
             assert max(y for x, y in m["P"]) < 7.2, ("trimmed to the straight main side, no curl", m["P"][-4:])
@@ -615,6 +669,16 @@ def selftest():
         wl = Main(roads, ground(), [], bx, lots=[Polygon([(106, y0), (160, y0), (160, 40), (106, 40)])]); wl.build()
         ne = [p for p in wl.pieces if p["road"] == "main" and min(x for x, y in p["P"]) > 104 and min(y for x, y in p["P"]) > 0]
         assert (not ne) == gone and (wl.why["main read dropped: within 1 m of a lot boundary"] > 0) == gone, (y0, wl.why)
+    # H-A2g motorway batter: north kerb only x 0..30, a motorway centreline 13 m beyond it: that 30 m side has no reads in its 20 m neighbours, dropped
+    def ground_short():
+        g = ground()
+        for k in g.mem:
+            X, Y = np.meshgrid(k[0] * 1000 + c, k[1] * 1000 + c); g.mem[k] = np.where((Y > 0) & ((X < 0) | (X > 30)), 0.0, g.mem[k]).astype(np.float32)
+        return g
+    fw = ({"OBJECTID": 11, "functionhierarchy": 1, "roadontype": 1, "roadnameoid": 11}, LineString([(-60, 20), (160, 20)]))
+    nside = lambda w: [p for p in w.pieces if p["road"] == "main" and min(y for x, y in p["P"]) > 0]
+    w1 = Main(roads[:1], ground_short(), [], bx); w1.build(); w2 = Main(roads[:1] + [fw], ground_short(), [], bx); w2.build()
+    assert len(nside(w1)) == 1 and not nside(w2) and w2.why["main read dropped: beside a motorway without reads in both 20 m neighbours"] > 0, (w1.why, w2.why)
     # H-A2e: the south kerb jogs out 2 m at x 60 with no reads x 52..68 (a bus bay mouth); a side street meeting from the NORTH at x 60 and a
     # path (fh 9) across the south side at x 60 do not stop the jog; a street meeting from the south does
     def ground_jog():
@@ -645,6 +709,15 @@ def selftest():
     assert not Main(mw, ground(), [], bx).build() and not Main(mw, ground(), [], bx, fh=(1, 6)).build(), "motorway drawn"
     lo = [(dict(p, functionhierarchy=5), g) for p, g in roads[:1]]
     assert not Main(lo, ground(), [], bx).build() and len(Main(lo, ground(), [], bx, fh=(2, 6)).build()) >= 2, "fh 5 with --fh 2,6"
+    # H-A2g: medians never join across a junction: divided road, median faces end at x 60 / 50, a kerb y=0 from x 64 (a slip-lane island): no fillet
+    g2 = kerbpcw.Ground("/nonexistent")
+    for i in (-1, 0):
+        for j in (-1, 0):
+            X, Y = np.meshgrid(i * 1000 + c, j * 1000 + c); z = np.where(np.abs(Y) >= 9, 0.15, 0.0)
+            z[(np.abs(Y) < 1.5) & (((X < 60) & (Y > 0)) | ((X < 50) & (Y <= 0)))] = 0.15; g2.mem[(i, j)] = z.astype(np.float32)   # staggered: no nose
+    wm = Main(dv, g2, [LineString([(64, 0), (120, 0)])], bx); mm = wm.build()   # the old code filleted one face onto the kerb, the other onto it
+    assert not wm.why["end closed onto kerb"] and not wm.why["end closed onto new"] and wm.why["median end left straight (closed only by a nose)"] >= 2, wm.why
+    assert all(LineString(m["P"]).length >= 20 for m in mm if m["road"] == "median"), "short median"
     # kerbstate's own rise test is unchanged (shared helper)
     assert ks.selftest() == 0
     print("kerbmain selftest pass", dict(why))
