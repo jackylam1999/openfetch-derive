@@ -68,6 +68,12 @@ EXT_MAX, EXT_TOL, EXT_BAD = float(os.environ.get("KERBMAIN_EXT_MAX", 40.0)), 1.5
 # offset up to EXT_MAX m, but only when that reaches a mouth end; refused when it crosses a centreline, kerb or new line, meets a building or
 # lot, or when more than EXT_BAD of the ground reads on the way put the kerb more than EXT_TOL m off the carried offset. Ends that cannot
 # reach a mouth go to the trim/blank rule as before. EXT_MAX 0 = off.
+MT_MARG, MT_ANG, MT_D, MT_AT, MT_MAX = 2.0, 45.0, 20.0, (6, 9, 12, 15, 18, 21, 24), 25.0
+# H-A2p (2 Dec 2026): an end inside a cross street's carriageway is trimmed back to that street's own kerb line. For each free end: cross
+# centrelines (fh <= 7) within MT_D m at >= MT_ANG deg to the end heading; hw = median LiDAR half-width of the cross street on the end's side,
+# read 6-24 m along it each way (the direction with more reads); an end nearer the cross centreline than hw - MT_MARG is cut back until it is
+# hw away (at most MT_MAX m). Pack v12 09/29 and C-B ends that ran to the middle of side-street mouths; the line's own reads carry on across
+# a mouth because the cross street rises to its crown, so a walk read or a rise behind the line cannot see it (both measured, both failed).
 MAIN_FH, CROSS_FH = (2, 4), (2, 6)   # fh 1 (motorways): barriers, not kerbs (H-A2b, 2 Dec 2026)
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
@@ -604,12 +610,66 @@ class Main:
                     out.pop(i); why["end rule: line blanked (no mouth to trim back to)"] += 1; why["end rule: km blanked"] += L.length / 1000
                 else:
                     out[i] = dict(out[i], P=[tuple(c[:2]) for c in cut.coords]); why["end rule: trimmed back to a mouth"] += 1; why["end rule: km trimmed"] += (L.length - cut.length) / 1000
+        out = self.mouth_trim(out)
         short = [m for m in out if m["P"][0] != m["P"][-1] and LineString(m["P"]).length < RUN_MIN]
         why["end rule: leftover under 20 m dropped"] += len(short); out = [m for m in out if not any(m is x for x in short)]
         for i, k, kind in self.free_ends(out):
             P0 = out[i]["P"][k]; why["open end: " + kind] += 1; self.open_ends.append((P0[0], P0[1], kind))
         why["end rule: km blanked"] = round(why["end rule: km blanked"], 3); why["end rule: km trimmed"] = round(why["end rule: km trimmed"], 3)
         return out, before
+
+
+def _cross_hw(self, W, q, P0):
+    """median LiDAR half-width of cross street W on P0's side, read MT_AT m along it each way (the way with more reads), or None"""
+    best = []
+    for dirn in (1, -1):
+        hs = []
+        for k in MT_AT:
+            qq = q + dirn * k
+            if not 0 < qq < W.length:
+                continue
+            c = np.array(W.interpolate(qq).coords[0][:2]); a = np.array(W.interpolate(max(qq - 1, 0)).coords[0][:2]); b = np.array(W.interpolate(min(qq + 1, W.length)).coords[0][:2])
+            t = unit(b - a); n = np.array([-t[1], t[0]]); sg = 1 if (P0 - c) @ n >= 0 else -1
+            tt = np.arange(0, WALK + 1e-9, DT); h = self.G.height(c[0] + sg * n[0] * tt, c[1] + sg * n[1] * tt)
+            if np.isfinite(h[:int(WALK / DT)]).mean() < 0.3:
+                continue
+            v = walk(h, np.inf)[0]
+            if np.isfinite(v) and 1.5 <= v <= 15:
+                hs.append(float(v))
+        if len(hs) > len(best):
+            best = hs
+    return float(np.median(best)) if best else None
+
+
+def _mouth_trim(self, out):
+    """H-A2p: free ends inside a cross street's carriageway cut back to its kerb line (see MT_MARG)"""
+    why = self.why
+    for i, k, kind in self.free_ends(out):
+        if kind == "box edge" or out[i].get("road") == "median":
+            continue
+        P = np.asarray(out[i]["P"]); P0 = P[k]; t0 = unit(P0 - (P[min(3, len(P) - 1)] if k == 0 else P[max(-4, -len(P))])); L = LineString(out[i]["P"]); worst = None
+        for j in self.WT.query(Point(P0).buffer(MT_D)):
+            W = self.WG[j]; d = W.distance(Point(P0)); q = W.project(Point(P0))
+            if d > MT_D:
+                continue
+            a = np.array(W.interpolate(max(q - 1, 0)).coords[0][:2]); b = np.array(W.interpolate(min(q + 1, W.length)).coords[0][:2])
+            if abs(unit(b - a) @ t0) >= np.cos(np.radians(MT_ANG)):
+                continue
+            hw = self._cross_hw(W, q, P0)
+            if hw is not None and d < hw - MT_MARG and (worst is None or d - hw < worst[0]):
+                worst = (d - hw, W, hw)
+        if worst is None:
+            continue
+        _, W, hw = worst; cut = None
+        for dd in np.arange(0.5, min(MT_MAX, L.length - STUB_MIN) + 1e-9, 0.5):
+            sub = shapely.ops.substring(L, 0, L.length - dd) if k == -1 else shapely.ops.substring(L, dd, L.length)
+            if W.distance(Point(sub.coords[k])) >= hw:
+                cut = sub; break
+        if cut is None:
+            why["mouth trim: end inside a cross street, left (no cut within 25 m)"] += 1; continue
+        out[i] = dict(out[i], P=[tuple(c[:2]) for c in cut.coords]); why["mouth trim: end cut back to the cross street's kerb"] += 1
+        why["mouth trim: m"] = round(why["mouth trim: m"] + L.length - cut.length, 1)
+    return out
 
 
 def _extend(self, out, i, k):
@@ -651,6 +711,10 @@ def _extend(self, out, i, k):
                 why["extend refused: building, lot or loop"] += 1; return None
             why["extend: mid-block end carried to a mouth"] += 1; why["extend: m"] += round(d, 1); return pts
     why["extend refused: no mouth within reach"] += 1; return None
+
+
+Main._cross_hw = _cross_hw
+Main.mouth_trim = _mouth_trim
 
 
 def merged(pieces):
@@ -737,6 +801,11 @@ def selftest():
     assert wf.fillet(np.array([-40.0, 50.0]), t0, LineString([(-36, 56), (-35, 56)]), []) is None, "S-bend onto a parallel kerb"
     assert wf.fillet(np.array([-40.0, 50.0]), t0, LineString([(-30, 53), (-10, 53)]), []) is None, "H-A2m: S onto the same side 3 m out over 10 m (47 deg total; v9 04/24 turned 71-74)"
     assert wf.fillet(np.array([-40.0, 50.0]), t0, LineString([(-39, 51), (-39, 80)]), []) is None, "corner under 3 m radius"
+    # H-A2p: a north-side line run on to the side street's centreline (pack v12 09/29) is cut back to the side street's kerb x 96; one stopping
+    # at x 95 is left alone; the median-side south line is untouched
+    got = wf.mouth_trim([dict(P=[(40.0, 6.75), (70.0, 6.75), (100.0, 6.75)], road="main")])
+    assert 95.5 < max(x for x, y in got[0]["P"]) <= 96.01, ("H-A2p mouth trim", got[0]["P"][-1])
+    got = wf.mouth_trim([dict(P=[(40.0, 6.75), (95.0, 6.75)], road="main")]); assert got[0]["P"][-1] == (95.0, 6.75), "H-A2p: an end short of the mouth stays"
     def ground_round():                                   # the corner kerb returns curve from x 92 / 108 (no main reads there) onto x 96 / 104 at y 11
         g = ground()
         for k in g.mem:
