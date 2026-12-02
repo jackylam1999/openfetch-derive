@@ -74,7 +74,14 @@ MT_MARG, MT_ANG, MT_D, MT_AT, MT_MAX = 2.0, 45.0, 20.0, (6, 9, 12, 15, 18, 21, 2
 # read 6-24 m along it each way (the direction with more reads); an end nearer the cross centreline than hw - MT_MARG is cut back until it is
 # hw away (at most MT_MAX m). Pack v12 09/29 and C-B ends that ran to the middle of side-street mouths; the line's own reads carry on across
 # a mouth because the cross street rises to its crown, so a walk read or a rise behind the line cannot see it (both measured, both failed).
+MC_FH, MC_ANG, MC_OVER, MC_HW = int(os.environ.get("KERBMAIN_MC_FH", 7)), 45.0, 5.0, 3.0
+# H-A2q (2 Dec 2026): a line that a street centreline (fh <= MC_FH) crosses at >= MC_ANG deg, the centreline running on >= MC_OVER m past
+# the crossing both ways, runs across that street's mouth: the stretch nearer that centreline than its measured half-width on each side
+# (default MC_HW when unread) is cut out, so each piece ends at the cross street's kerb line (pack v13 28: a line straight across a
+# side-street mouth mid-line; Jacky: kerbs return into lane mouths, never across). env KERBMAIN_MC_FH: lab A/B only (9 adds driveways/lanes).
 MAIN_FH, CROSS_FH = (2, 4), (2, 6)   # fh 1 (motorways): barriers, not kerbs (H-A2b, 2 Dec 2026)
+if os.environ.get("KERBMAIN_GSTEP_LO"):                       # lab A/B only (low-kerb hypothesis, 2 Dec 2026)
+    ks.GSTEP = (float(os.environ["KERBMAIN_GSTEP_LO"]), ks.GSTEP[1])
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 
@@ -169,6 +176,7 @@ class Main:
         st = [(p, g) for p, g in roads if int(p.get("roadontype", 1)) == 1]
         self.WL = [(p.get("OBJECTID"), q) for p, g in st if int(p.get("functionhierarchy", 9)) <= 7 for q in ks.parts(g)]
         self.WG = [q for _, q in self.WL]; self.WT = STRtree(self.WG)
+        self.XG = [q for p, g in st if int(p.get("functionhierarchy", 9)) <= MC_FH for q in ks.parts(g)]; self.XT = STRtree(self.XG) if self.XG else None
         fh = (max(fh[0], 2), fh[1]); self.fh = fh
         MM = [(p.get("OBJECTID"), q) for p, g in st if fh[0] <= int(p.get("functionhierarchy", 9)) <= fh[1] for q in ks.parts(g)]
         self.MI = [o for o, _ in MM]; self.MG = [q for _, q in MM]; self.MT = STRtree(self.MG)
@@ -610,7 +618,7 @@ class Main:
                     out.pop(i); why["end rule: line blanked (no mouth to trim back to)"] += 1; why["end rule: km blanked"] += L.length / 1000
                 else:
                     out[i] = dict(out[i], P=[tuple(c[:2]) for c in cut.coords]); why["end rule: trimmed back to a mouth"] += 1; why["end rule: km trimmed"] += (L.length - cut.length) / 1000
-        out = self.mouth_trim(out)
+        out = self.mouth_trim(self.mouth_cut(out))
         short = [m for m in out if m["P"][0] != m["P"][-1] and LineString(m["P"]).length < RUN_MIN]
         why["end rule: leftover under 20 m dropped"] += len(short); out = [m for m in out if not any(m is x for x in short)]
         for i, k, kind in self.free_ends(out):
@@ -713,7 +721,55 @@ def _extend(self, out, i, k):
     why["extend refused: no mouth within reach"] += 1; return None
 
 
+def _mouth_cut(self, out):
+    """H-A2q: cut a line where a cross street's centreline runs through it (see MC_FH)"""
+    if self.XT is None:
+        return out
+    why = self.why; res = []
+    for m in out:
+        L = LineString(m["P"])
+        if m.get("road") == "median" or m["P"][0] == m["P"][-1]:
+            res.append(m); continue
+        bad = []
+        for j in self.XT.query(L, predicate="crosses"):
+            W = self.XG[j]
+            for x in ks.parts(W.intersection(L)):
+                if x.geom_type != "Point":
+                    continue
+                q, s = W.project(x), L.project(x)
+                if min(q, W.length - q) < MC_OVER:
+                    continue
+                tw = unit(np.array(W.interpolate(min(q + 1, W.length)).coords[0][:2]) - np.array(W.interpolate(max(q - 1, 0)).coords[0][:2]))
+                tl = unit(np.array(L.interpolate(min(s + 1, L.length)).coords[0][:2]) - np.array(L.interpolate(max(s - 1, 0)).coords[0][:2]))
+                if abs(tw @ tl) >= np.cos(np.radians(MC_ANG)):
+                    continue
+                hws = {}
+                for sg in (1, -1):
+                    Ps = np.array(L.interpolate(min(max(s + sg * 3, 0), L.length)).coords[0][:2]); h = self._cross_hw(W, q, Ps); hws[sg] = h if h is not None else MC_HW
+                a = s; b = s
+                while a > 0 and W.distance(L.interpolate(a)) < hws[-1]:
+                    a -= 0.5
+                while b < L.length and W.distance(L.interpolate(b)) < hws[1]:
+                    b += 0.5
+                bad.append((max(a, 0), min(b, L.length)))
+        if not bad:
+            res.append(m); continue
+        why["mouth cut: line crossed a street mouth, cut"] += len(bad); why["mouth cut: m"] = round(why["mouth cut: m"] + sum(b - a for a, b in bad), 1)
+        keep, s0 = [], 0.0
+        for a, b in sorted(bad):
+            if a > s0:
+                keep.append((s0, a))
+            s0 = max(s0, b)
+        if s0 < L.length:
+            keep.append((s0, L.length))
+        for a, b in keep:
+            if b - a >= 1.0:
+                sub = shapely.ops.substring(L, a, b); res.append(dict(m, P=[tuple(c[:2]) for c in sub.coords]))
+    return res
+
+
 Main._cross_hw = _cross_hw
+Main.mouth_cut = _mouth_cut
 Main.mouth_trim = _mouth_trim
 
 
@@ -806,6 +862,10 @@ def selftest():
     got = wf.mouth_trim([dict(P=[(40.0, 6.75), (70.0, 6.75), (100.0, 6.75)], road="main")])
     assert 95.5 < max(x for x, y in got[0]["P"]) <= 96.01, ("H-A2p mouth trim", got[0]["P"][-1])
     got = wf.mouth_trim([dict(P=[(40.0, 6.75), (95.0, 6.75)], road="main")]); assert got[0]["P"][-1] == (95.0, 6.75), "H-A2p: an end short of the mouth stays"
+    # H-A2q: a north-side line straight across the side-street mouth (pack v13 28) is cut into two pieces ending at the side street's kerbs x 96 / 104
+    got = wf.mouth_cut([dict(P=[(40.0, 6.75), (160.0, 6.75)], road="main")])
+    assert len(got) == 2 and 95.5 < max(x for x, y in got[0]["P"]) <= 96.01 and 103.99 <= min(x for x, y in got[1]["P"]) < 104.5, ("H-A2q mouth cut", [g["P"] for g in got])
+    got = wf.mouth_cut([dict(P=[(40.0, -6.75), (160.0, -6.75)], road="main")]); assert len(got) == 1, "H-A2q: the south side (no street through it) stays whole"
     def ground_round():                                   # the corner kerb returns curve from x 92 / 108 (no main reads there) onto x 96 / 104 at y 11
         g = ground()
         for k in g.mem:
