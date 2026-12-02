@@ -108,6 +108,16 @@ V_LOT_D = float(os.environ.get("KERBMAIN_V_LOT_D", 2.0))
 #   known-answer lost 0.9 km of <= 1 m kerb when every read inside a lot went, cadastre sits that far off), on main roads (fh 2-4) only: at 2 m
 #   known-answer fh 2-4 was neutral (-3 / +7 m of <= 1 m) while fh 5-6 lost 0.55 km of <= 1 m council kerb (streets inside large lots: estates,
 #   campuses). Line 332692 bulged 3 m into the yards on reads 2.5 m inside the lots (rev-1202b c07/c09).
+V_LOT_SMALL = float(os.environ.get("KERBMAIN_V_LOT_SMALL", 0))   # R2b, m2; 0 = off (default until the lead decides; lab A/B)
+# R2b (N3 inner Sydney, 3 Dec 2026, spot p38: a local-road line carried straight past the street's bend into a lot courtyard): V_LOT on fh 5-6
+#   chains too, but only for lots under V_LOT_SMALL m2 (H-A2v: every lot on fh 5-6 lost 0.24 km of <= 1 m kerb on streets inside large
+#   estate / campus lots). Measured at 1,000 / 2,000 / 5,000 m2: lanes-l1/r2/README.md.
+V_NORISE = int(os.environ.get("KERBMAIN_V_NORISE", 0)); NR_L, NR_D = 10.0, 1.5   # R2a; 0 = off (default until the lead decides; lab A/B)
+# R2a (N3 inner Sydney, 3 Dec 2026, spot p52: a line diagonally across the paved Lee St forecourt at Central, no kerb face along it): on a
+#   local road (own street centreline fh 5-6), a stretch of a placed line with no kerb rise (the read rise: kerbstate.first_rise with
+#   STEP_LO, its face within NR_D m of the line) for >= NR_L m is cut out BEFORE the end rule, so the cut ends are finished by the end rule
+#   (closed, carried to a mouth, trimmed back to a mouth or blanked; no free hook); an end carried on (H-A2o) may not bridge such a stretch.
+#   Stations with mostly no ground count as no rise only inside a stretch at least half read. Measured: lanes-l1/r2/README.md.
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 
@@ -209,7 +219,7 @@ class Main:
         self.KL = [q for g in kerbs for q in ks.parts(g) if q.length > 0.5]; self.new = []
         self.tram = list(tram); self.TT = STRtree(self.tram) if self.tram else None
         self.BL = list(buildings); self.BT = STRtree(self.BL) if self.BL else None
-        self.LL = list(lots); self.LT = STRtree(self.LL) if self.LL else None
+        self.LL = list(lots); self.LT = STRtree(self.LL) if self.LL else None; self.LA = np.array([g.area for g in self.LL])
         F1 = [q for p, g in roads if int(p.get("functionhierarchy", 9)) == 1 for q in ks.parts(g)]; self.F1T = STRtree(F1) if F1 else None
         self.LB = [q for g in self.LL for q in ks.parts(g.boundary)]; self.LBT = STRtree(self.LB) if self.LB else None
         self.fh_of = {p.get("OBJECTID"): int(p.get("functionhierarchy", 9)) for p, g in st}
@@ -319,10 +329,11 @@ class Main:
             keep[r[near]] = False; self.why[f"{tag} read dropped: within {LOT_FRONT_D:g} m of a lot boundary"] += len(near)
         if V_LOT and lot_in and self.LT is not None and keep.any():   # H-A2v V_LOT: a read inside a private lot is not the kerb
             r = np.flatnonzero(keep); R = C[r] + sg * N[r] * e[r][:, None]
-            inn = np.unique(self.LT.query(shapely.points(R), predicate="within")[0])
+            qi, qj = self.LT.query(shapely.points(R), predicate="within")
+            inn = np.unique(qi if np.isinf(lot_in) else qi[self.LA[qj] < lot_in])   # R2b: lot_in = largest lot area that counts
             if V_LOT_D > 0 and len(inn):
                 near_b = np.unique(self.LBT.query(shapely.points(R[inn]), predicate="dwithin", distance=V_LOT_D)[0]); inn = np.delete(inn, near_b)
-            keep[r[inn]] = False; self.why[f"{tag} read dropped: inside a private lot"] += len(inn)
+            keep[r[inn]] = False; self.why[f"{tag} read dropped: inside a private lot" + ("" if np.isinf(lot_in) else " under %g m2 (fh 5-6, R2b)" % lot_in)] += len(inn)
         keep &= np.abs(np.nan_to_num(e - roll(np.where(keep, e, np.nan), MED_N), nan=99)) <= MED_TOL
         if self.F1T is not None and keep.any():          # H-A2k: a read nearer a motorway centreline than its own is the batter, not this kerb
             r = np.flatnonzero(keep); R = C[r] + sg * N[r] * e[r][:, None]; F1 = self.F1T.geometries
@@ -384,7 +395,8 @@ class Main:
             why["main stations"] += len(s); why["main km walked"] += G.length / 1000
             for sg in (1, -1):
                 why["main side stations with a read"] += int(np.isfinite(E[sg]).sum())
-                lot_in = min(self.fh_of.get(o, 9) for o in ids) <= MAIN_FH[1] if ids else False   # V_LOT on main roads only (see V_LOT)
+                fh_c = min(self.fh_of.get(o, 9) for o in ids) if ids else 9
+                lot_in = np.inf if fh_c <= MAIN_FH[1] else V_LOT_SMALL if fh_c <= 6 else 0.0   # V_LOT on main roads; fh 5-6 small lots (R2b)
                 for st_, P in self.side_pieces(s, C, N, E[sg], sg, self.KL, ET, H=H, mid=mid, lot_in=lot_in):
                     mains.append(dict(G=G, ids=ids, sg=sg, s=st_, P=P, C=C, N=N, S=s, dx=dx[sg]))
             for ring in self.medians(s, C, N, H, mid, dx, E[-1], E[1]):
@@ -597,6 +609,7 @@ class Main:
         why["stubs walked"] = len(stubs); why["stubs kept (close a corner)"] = len(used_stub)
         self.pieces = [dict(P=m["P"], road=m["road"]) for m in acc] + joins + [stubs[i] for i in sorted(used_stub)]
         out = merged(self.pieces)
+        out = self.norise_cut(out)
         out, before = self.end_rule(out)
         self.ends_before = [(m["P"][k][0], m["P"][k][1], kind) for m, k, kind in before]
         return out
@@ -779,6 +792,8 @@ def _extend(self, out, i, k):
                 why["extend refused: reads disagree with the carried offset"] += 1; return None
             if self.guard_piece(seg):
                 why["extend refused: building, lot or loop"] += 1; return None
+            if V_NORISE and self.norise_bad(LineString([tuple(P0)] + pts)):
+                why["extend refused: no kerb rise along 10 m (R2a)"] += 1; return None
             why["extend: mid-block end carried to a mouth"] += 1; why["extend: m"] += round(d, 1); return pts
     why["extend refused: no mouth within reach"] += 1; return None
 
@@ -868,6 +883,75 @@ def _ring_sharp(self, P):
     return n_ok / n if n else 0.0
 
 
+def _rise_at(self, p, t, c):
+    """R2a: 1.0 when a kerb rise as kerbmain reads one (kerbstate.first_rise with STEP_LO, its face less P_SHIFT) lies within NR_D m of
+    point p on a line heading t, walking away from c (the own street centreline); 0.0 when none; nan when the ground there is mostly unread"""
+    n = np.array([-t[1], t[0]]); n = n if (p - c) @ n >= 0 else -n
+    tt = np.arange(-(NR_D + 2.5), NR_D + 3.0 + 1e-9, DT); h = self.G.height(p[0] + n[0] * tt, p[1] + n[1] * tt)
+    if np.isfinite(h[np.abs(tt) <= NR_D + 0.5]).mean() < 0.5:
+        return np.nan
+    for i in range(4, len(h) - 10):
+        lo, hi = h[i - 4:i], h[i + 2:i + 6]
+        if np.isfinite(lo).sum() >= 2 and np.isfinite(hi).sum() >= 2 and STEP_LO <= np.nanmedian(hi) - np.nanmedian(lo) <= ks.GSTEP[1]:
+            back = h[i + 6:i + 10]
+            if np.isfinite(back).sum() >= 2 and np.nanmedian(back) - np.nanmedian(hi) <= -0.06:
+                continue
+            if abs(tt[0] + face(h, i) - kerbpcw.P_SHIFT) <= NR_D:
+                return 1.0
+    return 0.0
+
+
+def _norise_bad(self, L):
+    """R2a: [(a, b)] stretches along L (1 m stations) on a local road (own street fh 5-6) with no kerb rise for >= NR_L m"""
+    ss = np.arange(0.5, L.length, 1.0); st = np.full(len(ss), 2.0)          # 2 = not tested (no own street, or not fh 5-6)
+    for k, s in enumerate(ss):
+        p = np.array(L.interpolate(s).coords[0][:2]); t = unit(np.array(L.interpolate(min(s + 1, L.length)).coords[0][:2]) - np.array(L.interpolate(max(s - 1, 0)).coords[0][:2]))
+        own = None
+        for j in self.WT.query(Point(*p).buffer(E_MAX + 2)):
+            W = self.WG[j]; d = W.distance(Point(*p)); q = W.project(Point(*p))
+            if d > E_MAX + 2:
+                continue
+            tw = unit(np.array(W.interpolate(min(q + 1, W.length)).coords[0][:2]) - np.array(W.interpolate(max(q - 1, 0)).coords[0][:2]))
+            if abs(tw @ t) >= np.cos(np.radians(ALONG_ANG)) and (own is None or d < own[0]):
+                own = (d, j, np.array(W.interpolate(q).coords[0][:2]))
+        if own is not None and 5 <= self.fh_of.get(self.WL[own[1]][0], 9) <= 6:
+            st[k] = self._rise_at(p, t, own[2])
+    cand = (st == 0) | np.isnan(st); bad = []; i = 0
+    while i < len(ss):
+        if not cand[i]:
+            i += 1; continue
+        j = i
+        while j + 1 < len(ss) and cand[j + 1]:
+            j += 1
+        if ss[j] - ss[i] + 1.0 >= NR_L and (st[i:j + 1] == 0).mean() >= 0.5:
+            bad.append((max(ss[i] - 0.5, 0.0), min(ss[j] + 0.5, L.length)))
+        i = j + 1
+    return bad
+
+
+def _norise_cut(self, out):
+    """R2a: cut out of each merged line the local-road stretches with no kerb rise (see V_NORISE); the end rule then finishes the ends"""
+    if not V_NORISE:
+        return out
+    res = []
+    for m in out:
+        if m.get("road") == "median" or m["P"][0] == m["P"][-1]:
+            res.append(m); continue
+        L = LineString(m["P"]); bad = self.norise_bad(L)
+        if not bad:
+            res.append(m); continue
+        self.why["no-rise cut: stretches (R2a)"] += len(bad); self.why["no-rise cut: m"] = round(self.why["no-rise cut: m"] + sum(b - a for a, b in bad), 1)
+        s0 = 0.0
+        for a, b in bad + [(L.length, L.length)]:
+            if a - s0 >= 1.0:
+                res.append(dict(m, P=[tuple(c[:2]) for c in shapely.ops.substring(L, s0, a).coords]))
+            s0 = b
+    return res
+
+
+Main._rise_at = _rise_at
+Main.norise_bad = _norise_bad
+Main.norise_cut = _norise_cut
 Main.ring_sharp = _ring_sharp
 Main._inward = _inward
 Main.curl_cut = _curl_cut
@@ -1112,6 +1196,36 @@ def selftest():
     wm = Main(dv, g2, [LineString([(64, 0), (120, 0)])], bx); mm = wm.build()   # the old code filleted one face onto the kerb, the other onto it
     assert not wm.why["end closed onto kerb"] and not wm.why["end closed onto new"] and wm.why["median end left straight (closed only by a nose)"] >= 2, wm.why
     assert all(LineString(m["P"]).length >= 20 for m in mm if m["road"] == "median"), "short median"
+    # R2a / R2b (N3, 3 Dec 2026) on a local road (fh 6, --fh 2,6), kerbs at |y| 7
+    global V_NORISE, V_LOT_SMALL
+    def g_flat(fn):
+        g = kerbpcw.Ground("/nonexistent")
+        for i in (-1, 0):
+            for j in (-1, 0):
+                X, Y = np.meshgrid(i * 1000 + c, j * 1000 + c); g.mem[(i, j)] = fn(X, Y).astype(np.float32)
+        return g
+    loc = lambda f: [({"OBJECTID": 31, "functionhierarchy": f, "roadontype": 1, "roadnameoid": 31}, LineString([(-60, 0), (160, 0)]))]
+    # R2a: no kerb face on the north side x 40..66 (a paved forecourt): the jog drawn across it is cut (the end rule then finishes the ends);
+    # off, or on a main road (fh 3), it stays
+    nr = lambda X, Y: np.where((np.abs(Y) >= 7) & ~((Y > 0) & (X > 40) & (X < 66)), 0.15, 0.0)
+    across = lambda got: any(LineString(m["P"]).distance(Point(53, 6.75)) < 1.0 for m in got)
+    V_NORISE = 0; assert across(Main(loc(6), g_flat(nr), [], bx, fh=(2, 6)).build()), "R2a off: the jog across stays"
+    V_NORISE = 1; wr = Main(loc(6), g_flat(nr), [], bx, fh=(2, 6)); got = wr.build()
+    assert not across(got) and wr.why["no-rise cut: stretches (R2a)"] >= 1, ("R2a cut", wr.why)
+    assert across(Main(loc(3), g_flat(nr), [], bx, fh=(2, 6)).build()), "R2a is local roads (fh 5-6) only"
+    assert across(Main(loc(6), g_flat(lambda X, Y: np.where(np.abs(Y) >= 7, 0.15, 0.0)), [], bx, fh=(2, 6)).build()), "R2a keeps a kerb with its face"
+    V_NORISE = 0
+    # R2b: north kerb set back to y 12 for x 50..74 inside a 1,408 m2 lot from y 9 (reads 2.75 m inside it): dropped when lots under 2,000 m2
+    # count on fh 5-6, kept under 1,000 (and when off)
+    lb = lambda X, Y: np.where((Y >= 7) & ~((X > 50) & (X < 74) & (Y < 12)) | (Y <= -7), 0.15, 0.0)
+    lot = [Polygon([(40, 9), (84, 9), (84, 41), (40, 41)])]
+    into = lambda w: max(y for p in w.pieces for x, y in p["P"])
+    res = {}
+    for a in (0.0, 1000.0, 2000.0):
+        V_LOT_SMALL = a; w = Main(loc(6), g_flat(lb), [], bx, lots=lot, fh=(2, 6)); w.build(); res[a] = (into(w), w.why)
+    V_LOT_SMALL = 0.0
+    assert res[0.0][0] > 10 and res[1000.0][0] > 10, ("R2b off / lot over 1,000 m2: the line bulges into the lot", res[0.0][0], res[1000.0][0])
+    assert res[2000.0][0] < 8 and res[2000.0][1]["main read dropped: inside a private lot under 2000 m2 (fh 5-6, R2b)"] > 0, ("R2b", res[2000.0])
     # kerbstate's own rise test is unchanged (shared helper)
     assert ks.selftest() == 0
     print("kerbmain selftest pass", dict(why))
