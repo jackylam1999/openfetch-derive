@@ -47,6 +47,11 @@ MED_W, MED_RUN, LEVEL, MED_AREA = (0.8, 8.0), 5, 0.10, 30.0
 FOLD_MIN = 2.5   # kerbreview FOLD_D: two faces of one outline nearer than this read as a fold or dup (hard flags), so a drawn median outline
                  # (ring or nose) needs this width, and two new lines this close are one too many whichever way they face (A2 G3, 2 Dec 2026)
 STUB_MIN, STUB_READS, FIL_TURN = 6.0, 4, 150.0
+S_TOTAL, S_NET = 40.0, 0.5
+# H-A2m (2 Dec 2026, replaces the first skew-cut draft): a fillet that turns one way then back (net turn < S_NET of its total turn, total
+# >= S_TOTAL deg) is an S between two pieces at different offsets, not a corner: refused (pack v9 04/24: 71-74 deg total, a hook into the
+# lane). A heading-vs-centreline skew cut was tried first and refused: on Bankstown it cut real 20 deg kerb tapers at parking bays (172 m
+# of council-matched kerb lost) and lines turning from one street onto the next.
 FIL_MAXTURN, FIL_RMIN, ON_KERB = 100.0, 3.0, 0.5   # H-A2g: a fillet turns < 100 deg in all (S-bends count twice) on a radius >= 3 m; a stub is
                                                   # used only when its far end lies on a kerb or a new side within 0.5 m
 F1_D = 15.0   # H-A2g: a read within this of a motorway centreline needs JMIN reads in both 20 m neighbours (the batter beside fh 1)
@@ -54,6 +59,15 @@ BEYOND_W, BEYOND_MIN, BEYOND_SHARE, BEYOND = 10.0, 4, 0.5, (2.0, 4.0)
 # H-A2i: a kerb face does not fall away beyond it; a road crown does. Per 10 m window of a side, stations with ground are checked (median ground
 # 2-4 m beyond the read >= ground at the read); a window with >= 4 checked and < 50 % passing is cut (the end rules then end or trim the cut);
 # fewer than 4 checked: unchanged. Known-answer: keeps 99.7 % of <= 1 m sides, cuts the crown medians (pack v7 14/16/22/25) to 0.5-17 %.
+MEDUP_W, MEDUP_MIN, MEDUP_SHARE, MEDUP_STEP = 10.0, 3, 0.5, 0.08
+# H-A2n (2 Dec 2026): a median face has the raised strip right behind it. On a side facing a median, per 10 m window the stations with ground
+# 0.5-1.5 m both sides of the line are checked (ground behind minus ground road side >= 0.08 m); a window with >= 3 checked and < 50 % up is
+# cut (pack v9 03: the face ran on past the island tip across the slip lane, 27 % up there; good median 335935 92 %).
+EXT_MAX, EXT_TOL, EXT_BAD = float(os.environ.get("KERBMAIN_EXT_MAX", 40.0)), 1.5, 0.2   # env: lab A/B only
+# H-A2o (2 Dec 2026): a main side that stops mid-block (no ground, no rise, a jump) is carried on along its own street centreline at its end
+# offset up to EXT_MAX m, but only when that reaches a mouth end; refused when it crosses a centreline, kerb or new line, meets a building or
+# lot, or when more than EXT_BAD of the ground reads on the way put the kerb more than EXT_TOL m off the carried offset. Ends that cannot
+# reach a mouth go to the trim/blank rule as before. EXT_MAX 0 = off.
 MAIN_FH, CROSS_FH = (2, 4), (2, 6)   # fh 1 (motorways): barriers, not kerbs (H-A2b, 2 Dec 2026)
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
@@ -353,7 +367,30 @@ class Main:
         for m in acc:
             if m["road"] == "main":
                 m["road"] = self.median_facing(m)
+        acc = [x for m in acc for x in (self.medup_cut(m) if m["road"] == "median" and "S" in m else [m])]
         return self.join(acc)
+
+    def medup_cut(self, m):
+        """H-A2n: cut the 10 m windows of a median-facing side with no raised strip behind the line (a face run past an island tip)"""
+        if MEDUP_W <= 0:
+            return [m]
+        P = np.asarray(m["P"]); n = len(P); up = np.full(n, np.nan); d = np.arange(0.5, 1.51, 0.25)
+        for i in range(n):
+            u = m["sg"] * m["N"][int(np.argmin(np.abs(m["S"] - m["s"][i])))]
+            hb = self.G.height(P[i, 0] + u[0] * d, P[i, 1] + u[1] * d); hr = self.G.height(P[i, 0] - u[0] * d, P[i, 1] - u[1] * d)
+            if np.isfinite(hb).any() and np.isfinite(hr).any():
+                up[i] = float(np.nanmedian(hb) - np.nanmedian(hr) >= MEDUP_STEP)
+        keep = np.ones(n, bool); s = np.asarray(m["s"])
+        for w0 in np.arange(s[0], s[-1] + 1e-9, MEDUP_W):
+            w = (s >= w0) & (s < w0 + MEDUP_W); j = up[w][np.isfinite(up[w])]
+            if len(j) >= MEDUP_MIN and j.mean() < MEDUP_SHARE:
+                keep &= ~w; self.why["median window cut: no raised strip behind the face"] += 1
+        if keep.all():
+            return [m]
+        return [dict(m, s=s[r], P=[m["P"][i] for i in r]) for r in runs(s, keep)]
+
+    def extend(self, out, i, k):
+        return _extend(self, out, i, k)
 
     def median_facing(self, m):
         """'median' when another main centreline lies beyond the line within 30 m (the median face of a divided road)"""
@@ -399,6 +436,9 @@ class Main:
             B = bezier(P0, t0, P1, t1)
             if not smooth(B, t0, t1):
                 continue
+            net, _, tot = ks.turning(B)
+            if tot >= S_TOTAL and net < S_NET * tot:
+                self.why["fillet refused: S-bend between offsets (H-A2m)"] += 1; continue
             F = LineString(B); core = shapely.ops.substring(F, 0.3, F.length - 0.3)
             if not F.is_simple or len(self.WT.query(F, predicate="intersects")) or any(o.intersects(core) for o in others):
                 continue
@@ -545,6 +585,8 @@ class Main:
             if not mid:
                 break
             i, k = mid[0]; L = LineString(out[i]["P"]); P0 = Point(out[i]["P"][k]); KT = STRtree(self.KL) if self.KL else None
+            if out[i].get("road") != "median" and not out[i].get("ext") and (x := self.extend(out, i, k)) is not None:
+                P = list(out[i]["P"]); out[i] = dict(out[i], P=(P + x) if k == -1 else (x[::-1] + P), ext=1); continue
             near = sorted([x for x in self.KL + [LineString(m["P"]) for n, m in enumerate(out) if n != i] if x.distance(P0) <= END_CLOSE], key=lambda x: x.distance(P0))
             for x in near:
                 q = x.interpolate(x.project(P0)); seg = LineString([P0, q])
@@ -568,6 +610,47 @@ class Main:
             P0 = out[i]["P"][k]; why["open end: " + kind] += 1; self.open_ends.append((P0[0], P0[1], kind))
         why["end rule: km blanked"] = round(why["end rule: km blanked"], 3); why["end rule: km trimmed"] = round(why["end rule: km trimmed"], 3)
         return out, before
+
+
+def _extend(self, out, i, k):
+    """H-A2o: points carrying line out[i] on from end k along its own street at its end offset to a mouth, or None"""
+    if EXT_MAX <= 0:
+        return None
+    why = self.why; P = np.asarray(out[i]["P"]); P0 = P[k]; t0 = unit(P0 - (P[min(3, len(P) - 1)] if k == 0 else P[max(-4, -len(P))]))
+    own = None
+    for j in self.WT.query(Point(P0).buffer(E_MAX)):
+        W = self.WG[j]; q = W.project(Point(P0)); a = np.array(W.interpolate(max(q - 2, 0)).coords[0][:2]); b = np.array(W.interpolate(min(q + 2, W.length)).coords[0][:2])
+        if abs(unit(b - a) @ t0) >= np.cos(np.radians(20)) and (own is None or W.distance(Point(P0)) < own[1]):
+            own = (j, W.distance(Point(P0)))
+    if own is None:
+        why["extend refused: no own street alongside"] += 1; return None
+    j, e = own; W = self.WG[j]; q0 = W.project(Point(P0)); c0 = np.array(W.interpolate(q0).coords[0][:2])
+    a = np.array(W.interpolate(max(q0 - 1, 0)).coords[0][:2]); b = np.array(W.interpolate(min(q0 + 1, W.length)).coords[0][:2]); tw = unit(b - a)
+    dirn = 1.0 if tw @ t0 > 0 else -1.0; sd = np.sign(tw[0] * (P0[1] - c0[1]) - tw[1] * (P0[0] - c0[0]))
+    pts, reads, bad = [], 0, 0; others = [LineString(m["P"]) for n, m in enumerate(out) if n != i]
+    for d in np.arange(2.0, EXT_MAX + 1e-9, 2.0):
+        q = q0 + dirn * d
+        if q < 0 or q > W.length:
+            why["extend refused: own street centreline ends"] += 1; return None
+        c = np.array(W.interpolate(q).coords[0][:2]); a = np.array(W.interpolate(max(q - 1, 0)).coords[0][:2]); b = np.array(W.interpolate(min(q + 1, W.length)).coords[0][:2])
+        t = unit(b - a); n = sd * np.array([-t[1], t[0]]); pts.append(tuple(c + n * e))
+        tt = np.arange(0, WALK + 1e-9, DT); h = self.G.height(c[0] + n[0] * tt, c[1] + n[1] * tt)
+        if np.isfinite(h[:int(WALK / DT)]).mean() >= 0.3:
+            r = walk(h, np.inf)[0]
+            if np.isfinite(r):
+                reads += 1; bad += abs(r - e) > EXT_TOL
+        seg = LineString([P0] + pts)
+        if len(self.WT.query(LineString(pts[-2:] if len(pts) > 1 else [tuple(P0), pts[-1]]), predicate="intersects")):
+            why["extend refused: crosses a street centreline"] += 1; return None
+        if (self.KL and len(STRtree(self.KL).query(seg, predicate="crosses"))) or any(seg.crosses(o) for o in others):
+            why["extend refused: crosses a kerb or line"] += 1; return None
+        if self.end_kind(LineString(list(map(tuple, P if k == -1 else P[::-1])) + pts), -1) == "mouth":
+            if reads and bad > EXT_BAD * reads:
+                why["extend refused: reads disagree with the carried offset"] += 1; return None
+            if self.guard_piece(seg):
+                why["extend refused: building, lot or loop"] += 1; return None
+            why["extend: mid-block end carried to a mouth"] += 1; why["extend: m"] += round(d, 1); return pts
+    why["extend refused: no mouth within reach"] += 1; return None
 
 
 def merged(pieces):
@@ -652,6 +735,7 @@ def selftest():
     wf = Main(roads, ground(), [], bx); t0 = np.array([1.0, 0.0])
     assert wf.fillet(np.array([-40.0, 50.0]), t0, LineString([(-36, 54), (-36, 80)]), []) is not None, "corner fillet"
     assert wf.fillet(np.array([-40.0, 50.0]), t0, LineString([(-36, 56), (-35, 56)]), []) is None, "S-bend onto a parallel kerb"
+    assert wf.fillet(np.array([-40.0, 50.0]), t0, LineString([(-30, 53), (-10, 53)]), []) is None, "H-A2m: S onto the same side 3 m out over 10 m (47 deg total; v9 04/24 turned 71-74)"
     assert wf.fillet(np.array([-40.0, 50.0]), t0, LineString([(-39, 51), (-39, 80)]), []) is None, "corner under 3 m radius"
     def ground_round():                                   # the corner kerb returns curve from x 92 / 108 (no main reads there) onto x 96 / 104 at y 11
         g = ground()
