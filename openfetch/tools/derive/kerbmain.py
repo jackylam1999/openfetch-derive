@@ -38,6 +38,8 @@ JW, JMIN = ks.JW, ks.JMIN
 JOG_GAP, END_R, STUB_L, MOUTH_D, EDGE_D, END_CLOSE = 30.0, 12.0, 25.0, 15.0, 3.0, 1.5
 ALONG_D, ALONG_ANG, TRAM_D, BLD_D, LOT_SHARE = 3.0, 30.0, 15.0, 0.5, 0.2
 MED_W, MED_RUN, LEVEL, MED_AREA = (0.8, 8.0), 5, 0.10, 30.0
+FOLD_MIN = 2.5   # kerbreview FOLD_D: two faces of one outline nearer than this read as a fold or dup (hard flags), so a drawn median outline
+                 # (ring or nose) needs this width, and two new lines this close are one too many whichever way they face (A2 G3, 2 Dec 2026)
 STUB_MIN, STUB_READS, FIL_TURN = 6.0, 4, 150.0
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
@@ -251,7 +253,7 @@ class Main:
                 m = (p + q) / 2; r = np.hypot(*(p - q)) / 2; v = unit(p - m)
                 return [tuple(m + r * (np.cos(x) * v + np.sin(x) * d)) for x in th]
             ring = [tuple(x) for x in Pa] + nose(Pa[-1], Pb[-1], t0) + [tuple(x) for x in Pb[::-1]] + nose(Pb[0], Pa[0], -t0)
-            rings.append(ring + [ring[0]])
+            rings.append((ring + [ring[0]], float(np.median(B - A))))
         return rings
 
     def build(self):
@@ -264,14 +266,14 @@ class Main:
                 for st_, P in self.side_pieces(s, C, N, E[sg], sg, self.KL, ET):
                     mains.append(dict(G=G, ids=ids, sg=sg, s=st_, P=P, C=C, N=N, S=s, dx=dx[sg]))
             for ring in self.medians(s, C, N, H, mid, dx, E[-1], E[1]):
-                mains.append(dict(ring=ring))
+                mains.append(dict(ring=ring[0], w=ring[1]))
         acc, lines, facing = [], [], []           # longest first; a later piece may not double an accepted one facing the same way (two faces
         #                                           of a median under ALONG_D wide face each other and are both kept)
         for m in sorted(mains, key=lambda m: -LineString(m.get("P") or m.get("ring")).length):
             P = m.get("P") or m["ring"]; L = LineString(P); T = STRtree(lines) if lines else None
             if "ring" in m:
-                if Polygon(P).area < MED_AREA:
-                    why["median refused: under 30 m2 (kerbreview loop)"] += 1; continue
+                if Polygon(P).area < MED_AREA or m["w"] < FOLD_MIN:
+                    why["median refused: under 30 m2 or under 2.5 m wide (kerbreview loop, fold)"] += 1; continue
                 if self.alongside(P, self.KL + lines, STRtree(self.KL + lines) if self.KL or lines else None).any():
                     why["median refused: existing kerb alongside"] += 1; continue
                 if self.TT is not None and len(self.TT.query(L, predicate="dwithin", distance=TRAM_D)):
@@ -280,7 +282,7 @@ class Main:
                     why["median refused: crosses a kerb, building or lot"] += 1; continue
                 acc.append(dict(P=P, road="median")); lines.append(L); facing.append(None); continue
             f = unit(-m["sg"] * m["N"][np.searchsorted(m["S"], m["s"])].mean(0)); same = [L2 for L2, f2 in zip(lines, facing) if f2 is None or f2 @ f > 0]
-            bad = self.alongside(P, same, STRtree(same) if same else None)
+            bad = self.alongside(P, same, STRtree(same) if same else None) | self.alongside(P, lines, T, FOLD_MIN)
             if bad.any():
                 why["main station dropped: new line alongside"] += int(bad.sum())
                 keep = np.ones(len(P), bool); keep[bad] = False
@@ -354,7 +356,7 @@ class Main:
                         and np.hypot(*(a[2] - b[2])) <= MED_W[1] + 1 and a[3] @ b[3] > 0.8 and abs((b[2] - a[2]) @ a[3]) < 3.0), key=lambda x: x[0])
         for d, i, j in pairs:
             (m, k, P0, t0), (o, kk, P1, t1) = E[i], E[j]
-            if (id(m), k) in closed or (id(o), kk) in closed or d < 0.5 or min(self.area.boundary.distance(Point(P0)), self.area.boundary.distance(Point(P1))) <= EDGE_D:
+            if (id(m), k) in closed or (id(o), kk) in closed or d < FOLD_MIN or min(self.area.boundary.distance(Point(P0)), self.area.boundary.distance(Point(P1))) <= EDGE_D:
                 continue
             c = [P0, P0 + t0 * 0.6 * d, P1 + t1 * 0.6 * d, P1]; u = np.linspace(0, 1, 13)[:, None]
             B = (1 - u) ** 3 * c[0] + 3 * (1 - u) ** 2 * u * c[1] + 3 * (1 - u) * u ** 2 * c[2] + u ** 3 * c[3]; F = LineString(B)
@@ -408,7 +410,8 @@ class Main:
         why["stubs walked"] = len(stubs); why["stubs kept (close a corner)"] = len(used_stub)
         self.pieces = [dict(P=m["P"], road=m["road"]) for m in acc] + joins + [stubs[i] for i in sorted(used_stub)]
         out = merged(self.pieces)
-        out, ends0 = self.end_rule(out)
+        out, before = self.end_rule(out)
+        self.ends_before = [(m["P"][k][0], m["P"][k][1], kind) for m, k, kind in before]
         return out
 
     def end_kind(self, L, k):
@@ -445,7 +448,7 @@ class Main:
         """lead's end rule (2 Dec 2026): a mid-block free end is closed onto a kerb within END_CLOSE m, or the line is trimmed back to the
         nearest point whose end would be a mouth end; nothing left: the line is blank. One change at a time, then the ends are read again
         (a blanked line can free the ends of lines that met it). Counts before and after go to why; the ends left to open_ends"""
-        why = self.why; before = self.free_ends(out)
+        why = self.why; before = [(out[i], k, kind) for i, k, kind in self.free_ends(out)]
         for _, _, kind in before:
             why["open end before end rule: " + kind] += 1
         why["end rule: km trimmed"] = why["end rule: km blanked"] = 0.0
@@ -471,6 +474,8 @@ class Main:
                     out.pop(i); why["end rule: line blanked (no mouth to trim back to)"] += 1; why["end rule: km blanked"] += L.length / 1000
                 else:
                     out[i] = dict(out[i], P=[tuple(c[:2]) for c in cut.coords]); why["end rule: trimmed back to a mouth"] += 1; why["end rule: km trimmed"] += (L.length - cut.length) / 1000
+        short = [m for m in out if m["P"][0] != m["P"][-1] and LineString(m["P"]).length < RUN_MIN]
+        why["end rule: leftover under 20 m dropped"] += len(short); out = [m for m in out if not any(m is x for x in short)]
         for i, k, kind in self.free_ends(out):
             P0 = out[i]["P"][k]; why["open end: " + kind] += 1; self.open_ends.append((P0[0], P0[1], kind))
         why["end rule: km blanked"] = round(why["end rule: km blanked"], 3); why["end rule: km trimmed"] = round(why["end rule: km trimmed"], 3)
@@ -534,7 +539,7 @@ def selftest():
         for i in (-1, 0):
             for j in (-1, 0):
                 X, Y = np.meshgrid(i * 1000 + c, j * 1000 + c); z = np.where(np.abs(Y) >= 7, 0.15, 0.0)
-                z[(np.abs(X - 100) < 4) & (Y > 0)] = 0.0; z[(Y > -3) & (Y < -1) & (X > 20) & (X < 60)] = 0.15
+                z[(np.abs(X - 100) < 4) & (Y > 0)] = 0.0; z[(Y > -3.2) & (Y < -0.2) & (X > 20) & (X < 60)] = 0.15
                 g.mem[(i, j)] = z.astype(np.float32)
         return g
     roads = [({"OBJECTID": 1, "functionhierarchy": 3, "roadontype": 1, "roadnameoid": 1}, LineString([(-60, 0), (160, 0)])),
@@ -551,7 +556,7 @@ def selftest():
     assert len(south) == 1 and south[0].length > 200 and max(abs(abs(y) - 6.75) for x, y in south[0].coords) < 0.4, (why, [L.length for L in south])
     assert len(north) == 2 and all(max(abs(y - 6.75) for x, y in L.coords) < 0.4 for L in north), ("mouth splits the north side", why)
     assert max(x for L in north for x, y in L.coords if x < 100) < 96.5 and min(x for L in north for x, y in L.coords if x > 100) > 103.5, "no line across the mouth"
-    assert len(med) == 1 and Polygon(med[0]["P"]).area > 30 and abs(Polygon(med[0]["P"]).centroid.y + 2) < 0.4, ("median ring", why)
+    assert len(med) == 1 and Polygon(med[0]["P"]).area > 30 and abs(Polygon(med[0]["P"]).centroid.y + 1.7) < 0.4, ("median ring", why)
     assert why["end closed onto stub"] == 2 and why["stubs kept (close a corner)"] == 2 and why["open end before end rule: mouth"] == 0, why
     # end rule: the stub tops are mid-block ends with no kerb within 1.5 m, so both corners are trimmed back to the mouth (straight ends)
     assert why["open end before end rule: mid-block"] == 2 and why["end rule: trimmed back to a mouth"] == 2 and why["open end: mouth"] == 2 and not why["open end: mid-block"], why
@@ -569,12 +574,12 @@ def selftest():
     assert bw["main piece refused: within 0.5 m of a building"] == 1, bw
     lw = run(lots=[Polygon([(104, 5), (160, 5), (160, 30), (104, 30)])])[1]
     assert lw["main piece refused: a fifth or more inside private lots"] == 1, lw
-    # divided road: centrelines y=+-5, raised median |y|<1 with an opening at x 40..50, kerbs at |y|=9: each chain's median-facing side is drawn
+    # divided road: centrelines y=+-5, raised median |y|<1.5 with an opening at x 40..50, kerbs at |y|=9: each chain's median-facing side is drawn
     # (road "median") and the two faces either side of the opening are closed by rounded noses
     g = kerbpcw.Ground("/nonexistent")
     for i in (-1, 0):
         for j in (-1, 0):
-            X, Y = np.meshgrid(i * 1000 + c, j * 1000 + c); z = np.where(np.abs(Y) >= 9, 0.15, 0.0); z[(np.abs(Y) < 1) & ((X < 40) | (X > 50))] = 0.15
+            X, Y = np.meshgrid(i * 1000 + c, j * 1000 + c); z = np.where(np.abs(Y) >= 9, 0.15, 0.0); z[(np.abs(Y) < 1.5) & ((X < 40) | (X > 50))] = 0.15
             g.mem[(i, j)] = z.astype(np.float32)
     dv = [({"OBJECTID": 5, "functionhierarchy": 3, "roadontype": 1, "roadnameoid": 9}, LineString([(-60, 5), (160, 5)])),
           ({"OBJECTID": 6, "functionhierarchy": 3, "roadontype": 1, "roadnameoid": 9}, LineString([(160, -5), (-60, -5)]))]
@@ -611,7 +616,8 @@ def main(a):
     json.dump({"type": "FeatureCollection", "features": feats(got)}, open(out, "w"))
     w.why["main km walked"] = round(w.why["main km walked"], 2)
     if opt("--ends"):
-        json.dump([[round(x, 2), round(y, 2), k] for x, y, k in w.open_ends], open(opt("--ends"), "w"))
+        json.dump({"before_end_rule": [[round(x, 2), round(y, 2), k] for x, y, k in w.ends_before],
+                   "after_end_rule": [[round(x, 2), round(y, 2), k] for x, y, k in w.open_ends]}, open(opt("--ends"), "w"))
     if opt("--why"):
         json.dump(dict(w.why), open(opt("--why"), "w"), indent=1)
     print("lines", len(got), "km %.2f" % (sum(LineString(m["P"]).length for m in got) / 1000)); return 0
