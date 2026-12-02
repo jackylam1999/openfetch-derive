@@ -88,6 +88,11 @@ CURL_IN, CURL_L, CURL_STEP = 20.0, 8.0, 8.0
 # H-A2t (2 Dec 2026): a kerb return turns AWAY from the road; an end whose last CURL_L m turns toward its own road by more than CURL_IN deg
 # against the CURL_L m before is a hook into the carriageway (pack v15 26: 34 deg into the intersection), cut back CURL_STEP m (the tip) at a time
 # until it is not. Known-answer v16: > 20 deg flags 14 of 924 ends, 0 of 439 ends on the council kerb, 4 of 15 whose tip leaves it.
+RING_STEP, RING_SHARE = 0.07, 0.5
+# H-A2u (2 Dec 2026): a median ring needs a real kerb face round it: at >= RING_SHARE of its 1 m boundary stations the ground 0.5 m inside
+# stands >= RING_STEP m above the ground 0.5 m outside, and that step is > twice the outside fall (0.5 to 1.5 m out). A road crown or camber
+# rises as smoothly as it falls. Pack v16 03/21 and v13 23 (loops on plain road); all 17 known-answer/A2 rings scored: the 13 with imagery
+# visible were all on plain road at <= 0.27; the highest (0.56) is the only one kept.
 MAIN_FH, CROSS_FH = (2, 4), (2, 6)   # fh 1 (motorways): barriers, not kerbs (H-A2b, 2 Dec 2026)
 STEP_LO = float(os.environ.get("KERBMAIN_GSTEP_LO", 0.07))
 # H-A2r (2 Dec 2026): a main-road kerb rise from 7 cm (kerbstate GSTEP 10 cm stays for MR1). 22 % of North Sydney + CBD side-stations had no
@@ -371,6 +376,8 @@ class Main:
         for m in sorted(mains, key=lambda m: -LineString(m.get("P") or m.get("ring")).length):
             P = m.get("P") or m["ring"]; L = LineString(P); T = STRtree(lines) if lines else None
             if "ring" in m:
+                if self.ring_sharp(P) < RING_SHARE:
+                    why["median refused: no kerb face round the ring (road crown, H-A2u)"] += 1; continue
                 if Polygon(P).area < MED_AREA or m["w"] < FOLD_MIN:
                     why["median refused: under 30 m2 or under 2.5 m wide (kerbreview loop, fold)"] += 1; continue
                 if self.alongside(P, self.KL + lines, STRtree(self.KL + lines) if self.KL or lines else None).any():
@@ -804,6 +811,20 @@ def _curl_cut(self, out):
     return out
 
 
+def _ring_sharp(self, P):
+    """share of a ring's 1 m boundary stations with a kerb face (H-A2u); stations without ground both sides are not counted"""
+    poly = Polygon(P); B = poly.exterior; n_ok = n = 0
+    for d in np.arange(0, B.length, 1.0):
+        a = np.array(B.interpolate(d).coords[0][:2]); b = np.array(B.interpolate(d + 0.5).coords[0][:2]); t = unit(b - a); nv = np.array([-t[1], t[0]])
+        if not poly.contains(Point(*(a + nv))):
+            nv = -nv
+        o = np.array([0.5, -0.5, -1.5]); h = self.G.height(a[0] + nv[0] * o, a[1] + nv[1] * o)
+        if np.isfinite(h).all():
+            n += 1; n_ok += (h[0] - h[1] >= RING_STEP) and (h[0] - h[1] > 2 * abs(h[1] - h[2]))
+    return n_ok / n if n else 0.0
+
+
+Main.ring_sharp = _ring_sharp
 Main._inward = _inward
 Main.curl_cut = _curl_cut
 Main._cross_hw = _cross_hw
@@ -904,6 +925,9 @@ def selftest():
     tt = np.arange(0, WALK + 1e-9, DT); h8 = np.where(tt >= 5.0, 0.08, 0.0); h5 = np.where(tt >= 5.0, 0.05, 0.0)
     assert abs(walk(h8, np.inf)[0] - 5.0) < 0.6 and not np.isfinite(walk(h5, np.inf)[0]), ("H-A2r low kerb", walk(h8, np.inf)[0], walk(h5, np.inf)[0])
     assert ks.first_rise(h8) is None, "kerbstate (MR1) keeps its 10 cm step"
+    # H-A2u: the raised median strip (y -3.2..-0.2) has a kerb face round it; a ring drawn on flat road beside it has none
+    assert wf.ring_sharp([(22, -3.0), (58, -3.0), (58, -0.4), (22, -0.4), (22, -3.0)]) > 0.8, "H-A2u real median ring"
+    assert wf.ring_sharp([(70, -5.0), (90, -5.0), (90, -2.0), (70, -2.0), (70, -5.0)]) == 0.0, "H-A2u ring on plain road"
     # H-A2t: a north-side end curling toward the road (y 6.75 -> 1) is cut back to the straight; one turning away (a return up x 96) stays
     curl = [(x, 6.75) for x in range(0, 61, 2)] + [(62.0, 6.0), (64.0, 4.5), (65.5, 2.5), (66.0, 1.0)]
     got = wf.curl_cut([dict(P=curl, road="main")]); assert max(x for x, y in got[0]["P"]) < 63 and min(y for x, y in got[0]["P"]) > 5.5, ("H-A2t curl", got[0]["P"][-3:])
