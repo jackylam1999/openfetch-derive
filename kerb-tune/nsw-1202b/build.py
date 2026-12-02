@@ -25,14 +25,18 @@ for f in json.load(open(sys.argv[1]))['features']:
     if kid in guardfail: gf.append((kid,L,guardfail[kid])); continue
     assert abs(L-f['properties']['len'])<=0.101,(kid,L,f['properties']['len'])
     assert f['properties']['road'] in ('main','median') and f['geometry']['type']=='LineString'
-    add.append((kid,{'type':'Feature','properties':{'road':f['properties']['road'],'source':'model','length_m':L,'areas':areas(g)},'geometry':{'type':'LineString','coordinates':f['geometry']['coordinates']}}))
-ids={}; spots=[]
+    road=f['properties']['road']
+    if road=='median': road='main'   # lead decision 2 Dec (M-V18): kerb faces of main-road medians publish as road "main"; kerbs-check ROADS unchanged
+    add.append((kid,{'type':'Feature','properties':{'road':road,'kerbmain_road':f['properties']['road'],'source':'model','length_m':L,'areas':areas(g)},'geometry':{'type':'LineString','coordinates':f['geometry']['coordinates']}}))
+ids={}; spots=[]; med=[]
 for i,(kid,f) in enumerate(add):
-    ids[str(n0+i)]=kid; base.append(f)
+    ids[str(n0+i)]=kid
+    if f['properties'].pop('kerbmain_road')=='median': med.append(n0+i)
+    base.append(f)
     g=shape(f['geometry']); p=g.interpolate(0.5,normalized=True)
-    spots.append({'index':n0+i,'kerbmain':kid,'road':f['properties']['road'],'lon':round(p.x,7),'lat':round(p.y,7),'length_m':f['properties']['length_m'],'areas':f['properties']['areas']})
+    spots.append({'index':n0+i,'kerbmain':kid,'road':f['properties']['road'],'kerbmain_road':'median' if n0+i in med else f['properties']['road'],'lon':round(p.x,7),'lat':round(p.y,7),'length_m':f['properties']['length_m'],'areas':f['properties']['areas']})
 h['features']=base
 with gzip.open(V+'kerbs-nsw.geojson.gz','wt') as o: json.dump(h,o)
 json.dump(ids,open(V+'a2-ids.json','w'),indent=0); json.dump(spots,open(V+'a2-spots.json','w'),indent=0)
 json.dump({'out_of_box':outbox,'guard_fail':gf},open('/tmp/w/b-leftout.json','w'))
-print('base',n0,'added',len(add),round(sum(f['properties']['length_m'] for _,f in add)/1000,3),'km; outbox',outbox,'; guard',gf,'; final',len(base))
+print('median -> main',med); print('base',n0,'added',len(add),round(sum(f['properties']['length_m'] for _,f in add)/1000,3),'km; outbox',outbox,'; guard',gf,'; final',len(base))
