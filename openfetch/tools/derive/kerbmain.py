@@ -8,7 +8,7 @@ closed block rings. Here the rise walk MR1 already trusts to JUDGE a side (kerbs
             when a centreline lies beyond it (a divided road), its near face is this chain's side
   runs      kept: E_MIN <= e <= E_MAX and within MED_TOL of the rolling median of MED_N; runs of kept stations with gaps <= GAP m, >= RUN_MIN m,
             every JW m window with JMIN reads (kerbstate H18); line = chain offset by e smoothed (median 9, then mean 5)
-  guards    per station (the stretch is dropped, the rest re-qualifies): light rail within TRAM_D (George St), an existing kerb alongside within
+  guards    per read: within LOT_FRONT_D of a lot boundary (the lot front, H-A2d) is no read; per station (the stretch is dropped, the rest re-qualifies): light rail within TRAM_D (George St), an existing kerb alongside within
             ALONG_D, crossing an existing kerb; per piece (refused whole): within BLD_D of a building, LOT_SHARE or more inside private lots, loops
   jogs      two pieces on one side, gap <= JOG_GAP m, no street between, nothing alongside: a straight taper (road "join")
   ends      each free end is closed by a tangent cubic fillet (road "join", <= END_R m) onto an existing kerb or another new line that crosses no
@@ -39,6 +39,7 @@ E_MIN, E_MAX, MED_N, MED_TOL, GAP, RUN_MIN = 2.0, 25.0, 9, 1.0, 6.0, 20.0
 JW, JMIN = ks.JW, ks.JMIN
 JOG_GAP, END_R, STUB_L, MOUTH_D, EDGE_D, END_CLOSE = 30.0, 12.0, 25.0, 15.0, 3.0, 1.5
 ALONG_D, ALONG_ANG, TRAM_D, BLD_D, LOT_SHARE = 3.0, 30.0, 15.0, 0.5, 0.2
+LOT_FRONT_D = 1.0   # H-A2d (2 Dec 2026): a read this near a lot boundary is the lot front, not the kerb (cause C of the known-answer test)
 MED_W, MED_RUN, LEVEL, MED_AREA = (0.8, 8.0), 5, 0.10, 30.0
 FOLD_MIN = 2.5   # kerbreview FOLD_D: two faces of one outline nearer than this read as a fold or dup (hard flags), so a drawn median outline
                  # (ring or nose) needs this width, and two new lines this close are one too many whichever way they face (A2 G3, 2 Dec 2026)
@@ -137,6 +138,7 @@ class Main:
         self.tram = list(tram); self.TT = STRtree(self.tram) if self.tram else None
         self.BL = list(buildings); self.BT = STRtree(self.BL) if self.BL else None
         self.LL = list(lots); self.LT = STRtree(self.LL) if self.LL else None
+        self.LB = [q for g in self.LL for q in ks.parts(g.boundary)]; self.LBT = STRtree(self.LB) if self.LB else None
         self.chains = self._chains(st, lambda f: fh[0] <= f <= fh[1]); self.cross = self._chains(st, lambda f: CROSS_FH[0] <= f <= CROSS_FH[1], clip=False)
 
     def _chains(self, st, keep, clip=True):
@@ -220,7 +222,12 @@ class Main:
 
     def side_pieces(self, s, C, N, e, sg, existing, ET, lmin=RUN_MIN, nmin=0, win=True, tag="main"):
         """station runs that pass the stretch and piece guards: [(stations, points)]"""
-        keep = np.isfinite(e) & (e >= E_MIN) & (e <= E_MAX); keep &= np.abs(np.nan_to_num(e - roll(np.where(keep, e, np.nan), MED_N), nan=99)) <= MED_TOL
+        keep = np.isfinite(e) & (e >= E_MIN) & (e <= E_MAX)
+        if self.LBT is not None and keep.any():          # H-A2d: a read on a lot front (fence, garden wall, higher lot) is not the kerb
+            r = np.flatnonzero(keep); R = C[r] + sg * N[r] * e[r][:, None]
+            near = np.unique(self.LBT.query(shapely.points(R), predicate="dwithin", distance=LOT_FRONT_D)[0])
+            keep[r[near]] = False; self.why[f"{tag} read dropped: within {LOT_FRONT_D:g} m of a lot boundary"] += len(near)
+        keep &= np.abs(np.nan_to_num(e - roll(np.where(keep, e, np.nan), MED_N), nan=99)) <= MED_TOL
         out = []
         for r in runs(s, keep, lmin=lmin, nmin=nmin, win=win):
             k = np.zeros(len(s), bool); k[r] = True; P = self.place(s, C, N, e, sg, k); why = self.guard_pts(P, existing, ET)
@@ -592,6 +599,11 @@ def selftest():
     wd = Main(dv, g, [], bx); md = wd.build()
     assert sum(1 for p in wd.pieces if p["road"] == "median") == 4 and wd.why["median opening closed by a nose"] == 2, (wd.why, [p["road"] for p in wd.pieces])
     assert sum(1 for m in md if m["road"] == "median") == 2 and not any(m["P"][0] == m["P"][-1] for m in md), "two median outlines, no extra ring"
+    # H-A2d: a lot front 0.75 m behind the north-east reads (y 7.5): those reads are dropped and the piece is gone; one 2.25 m behind (y 9) keeps it
+    for y0, gone in ((7.5, True), (9.0, False)):
+        wl = Main(roads, ground(), [], bx, lots=[Polygon([(106, y0), (160, y0), (160, 40), (106, 40)])]); wl.build()
+        ne = [p for p in wl.pieces if p["road"] == "main" and min(x for x, y in p["P"]) > 104 and min(y for x, y in p["P"]) > 0]
+        assert (not ne) == gone and (wl.why["main read dropped: within 1 m of a lot boundary"] > 0) == gone, (y0, wl.why)
     # H-A2c: south kerb gone (no read on the median's side): the median is not drawn (it was the verge strip behind an unread kerb)
     def ground_nos():
         g = ground()
