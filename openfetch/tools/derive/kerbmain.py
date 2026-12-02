@@ -98,6 +98,16 @@ STEP_LO = float(os.environ.get("KERBMAIN_GSTEP_LO", 0.07))
 # H-A2r (2 Dec 2026): a main-road kerb rise from 7 cm (kerbstate GSTEP 10 cm stays for MR1). 22 % of North Sydney + CBD side-stations had no
 # 10 cm rise in reach (median range 0.09 m: worn, low or blurred kerbs). Known-answer (council hidden): 33.4 -> 54.0 km, added 83 % <= 1 m,
 # 14 % 1-3, 2.7 % > 3 (6 cm: 61.7 km, the extra 85/11/4 %, not taken). env KERBMAIN_GSTEP_LO: lab A/B only.
+V_STRIP = int(os.environ.get("KERBMAIN_V_STRIP", 1)); V_LOT = int(os.environ.get("KERBMAIN_V_LOT", 1))   # env: lab A/B only
+V_LOT_D = float(os.environ.get("KERBMAIN_V_LOT_D", 2.0))
+# H-A2v (2 Dec 2026), from the per-line review of v18 (rev-1202b) and LiDAR cross-sections of every flagged spot:
+# V_STRIP: a median face has a raised STRIP behind it: the ground behind must also fall back (a down face of >= MEDUP_STEP, 1 m windows) before the
+#   next street centreline behind (+1 m). A road that keeps rising (one-way crossfall, camber between two directional centrelines) passed H-A2n
+#   (ground behind higher) but has no second face: rev-1202b c10/c16/c11 and the long 335935 line were lane lines on sloping road.
+# V_LOT: a read inside a private lot by more than V_LOT_D m is not the kerb (H-A2d drops reads within 1 m of the boundary; 1-2 m inside is kept:
+#   known-answer lost 0.9 km of <= 1 m kerb when every read inside a lot went, cadastre sits that far off), on main roads (fh 2-4) only: at 2 m
+#   known-answer fh 2-4 was neutral (-3 / +7 m of <= 1 m) while fh 5-6 lost 0.55 km of <= 1 m council kerb (streets inside large lots: estates,
+#   campuses). Line 332692 bulged 3 m into the yards on reads 2.5 m inside the lots (rev-1202b c07/c09).
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 
@@ -202,6 +212,7 @@ class Main:
         self.LL = list(lots); self.LT = STRtree(self.LL) if self.LL else None
         F1 = [q for p, g in roads if int(p.get("functionhierarchy", 9)) == 1 for q in ks.parts(g)]; self.F1T = STRtree(F1) if F1 else None
         self.LB = [q for g in self.LL for q in ks.parts(g.boundary)]; self.LBT = STRtree(self.LB) if self.LB else None
+        self.fh_of = {p.get("OBJECTID"): int(p.get("functionhierarchy", 9)) for p, g in st}
         self.chains = self._chains(st, lambda f: fh[0] <= f <= fh[1]); self.cross = self._chains(st, lambda f: CROSS_FH[0] <= f <= CROSS_FH[1], clip=False)
 
     def _chains(self, st, keep, clip=True):
@@ -299,13 +310,19 @@ class Main:
                 keep = keep & ~m; self.why[f"{tag} window cut: falls away beyond (crown, not a kerb face)"] += 1
         return keep
 
-    def side_pieces(self, s, C, N, e, sg, existing, ET, lmin=RUN_MIN, nmin=0, win=True, tag="main", H=None, mid=None):
+    def side_pieces(self, s, C, N, e, sg, existing, ET, lmin=RUN_MIN, nmin=0, win=True, tag="main", H=None, mid=None, lot_in=False):
         """station runs that pass the stretch and piece guards: [(stations, points)]"""
         keep = np.isfinite(e) & (e >= E_MIN) & (e <= E_MAX)
         if self.LBT is not None and keep.any():          # H-A2d: a read on a lot front (fence, garden wall, higher lot) is not the kerb
             r = np.flatnonzero(keep); R = C[r] + sg * N[r] * e[r][:, None]
             near = np.unique(self.LBT.query(shapely.points(R), predicate="dwithin", distance=LOT_FRONT_D)[0])
             keep[r[near]] = False; self.why[f"{tag} read dropped: within {LOT_FRONT_D:g} m of a lot boundary"] += len(near)
+        if V_LOT and lot_in and self.LT is not None and keep.any():   # H-A2v V_LOT: a read inside a private lot is not the kerb
+            r = np.flatnonzero(keep); R = C[r] + sg * N[r] * e[r][:, None]
+            inn = np.unique(self.LT.query(shapely.points(R), predicate="within")[0])
+            if V_LOT_D > 0 and len(inn):
+                near_b = np.unique(self.LBT.query(shapely.points(R[inn]), predicate="dwithin", distance=V_LOT_D)[0]); inn = np.delete(inn, near_b)
+            keep[r[inn]] = False; self.why[f"{tag} read dropped: inside a private lot"] += len(inn)
         keep &= np.abs(np.nan_to_num(e - roll(np.where(keep, e, np.nan), MED_N), nan=99)) <= MED_TOL
         if self.F1T is not None and keep.any():          # H-A2k: a read nearer a motorway centreline than its own is the batter, not this kerb
             r = np.flatnonzero(keep); R = C[r] + sg * N[r] * e[r][:, None]; F1 = self.F1T.geometries
@@ -367,7 +384,8 @@ class Main:
             why["main stations"] += len(s); why["main km walked"] += G.length / 1000
             for sg in (1, -1):
                 why["main side stations with a read"] += int(np.isfinite(E[sg]).sum())
-                for st_, P in self.side_pieces(s, C, N, E[sg], sg, self.KL, ET, H=H, mid=mid):
+                lot_in = min(self.fh_of.get(o, 9) for o in ids) <= MAIN_FH[1] if ids else False   # V_LOT on main roads only (see V_LOT)
+                for st_, P in self.side_pieces(s, C, N, E[sg], sg, self.KL, ET, H=H, mid=mid, lot_in=lot_in):
                     mains.append(dict(G=G, ids=ids, sg=sg, s=st_, P=P, C=C, N=N, S=s, dx=dx[sg]))
             for ring in self.medians(s, C, N, H, mid, dx, E[-1], E[1]):
                 mains.append(dict(ring=ring[0], w=ring[1]))
@@ -412,6 +430,8 @@ class Main:
             hb = self.G.height(P[i, 0] + u[0] * d, P[i, 1] + u[1] * d); hr = self.G.height(P[i, 0] - u[0] * d, P[i, 1] - u[1] * d)
             if np.isfinite(hb).any() and np.isfinite(hr).any():
                 up[i] = float(np.nanmedian(hb) - np.nanmedian(hr) >= MEDUP_STEP)
+                if up[i] and V_STRIP:
+                    up[i] = self.strip_falls(P[i], u, m["ids"])
         keep = np.ones(n, bool); s = np.asarray(m["s"])
         for w0 in np.arange(s[0], s[-1] + 1e-9, MEDUP_W):
             w = (s >= w0) & (s < w0 + MEDUP_W); j = up[w][np.isfinite(up[w])]
@@ -420,6 +440,22 @@ class Main:
         if keep.all():
             return [m]
         return [dict(m, s=s[r], P=[m["P"][i] for i in r]) for r in runs(s, keep)]
+
+    def strip_falls(self, p, u, ids):
+        """H-A2v V_STRIP: 1.0 when the ground behind a median face falls back (a down face) before the next street centreline behind, 0.0 when
+        it does not, nan when the ground there is mostly unread"""
+        ray = LineString([p + u * 0.5, p + u * 30]); D = 30.0
+        for j in self.WT.query(ray, predicate="intersects"):
+            if self.WL[j][0] not in ids:
+                D = min(D, Point(*p).distance(self.WG[j].intersection(ray)))
+        tt = np.arange(-1.0, D + 1.0 + 1e-9, DT); h = self.G.height(p[0] + u[0] * tt, p[1] + u[1] * tt)
+        if np.isfinite(h).mean() < 0.5:
+            return np.nan
+        for i in range(int(2.0 / DT), len(h) - 6):
+            lo, hi = h[i - 4:i], h[i + 2:i + 6]
+            if np.isfinite(lo).sum() >= 2 and np.isfinite(hi).sum() >= 2 and np.nanmedian(lo) - np.nanmedian(hi) >= MEDUP_STEP:
+                return 1.0
+        return 0.0
 
     def extend(self, out, i, k):
         return _extend(self, out, i, k)
@@ -936,6 +972,14 @@ def selftest():
     # H-A2u: the raised median strip (y -3.2..-0.2) has a kerb face round it; a ring drawn on flat road beside it has none
     assert wf.ring_sharp([(22, -3.0), (58, -3.0), (58, -0.4), (22, -0.4), (22, -3.0)]) > 0.8, "H-A2u real median ring"
     assert wf.ring_sharp([(70, -5.0), (90, -5.0), (90, -2.0), (70, -2.0), (70, -5.0)]) == 0.0, "H-A2u ring on plain road"
+    # H-A2v V_STRIP: behind the north face of the raised median (y -0.2, looking south) the ground falls back: a strip; on road rising 4 % per m
+    # southwards (one-way crossfall, no strip) it does not
+    assert wf.strip_falls(np.array([40.0, 0.0]), np.array([0.0, -1.0]), {1}) == 1.0, "V_STRIP real median"
+    gs = kerbpcw.Ground("/nonexistent")
+    for i in (-1, 0):
+        for j in (-1, 0):
+            X, Y = np.meshgrid(i * 1000 + c, j * 1000 + c); gs.mem[(i, j)] = np.clip(-Y * 0.04, 0, 1.0).astype(np.float32)
+    assert Main(roads, gs, [], bx).strip_falls(np.array([40.0, 0.0]), np.array([0.0, -1.0]), {1}) == 0.0, "V_STRIP sloping road"
     # H-A2t: a north-side end curling toward the road (y 6.75 -> 1) is cut back to the straight; one turning away (a return up x 96) stays
     curl = [(x, 6.75) for x in range(0, 61, 2)] + [(62.0, 6.0), (64.0, 4.5), (65.5, 2.5), (66.0, 1.0)]
     got = wf.curl_cut([dict(P=curl, road="main")]); assert max(x for x, y in got[0]["P"]) < 63 and min(y for x, y in got[0]["P"]) > 5.5, ("H-A2t curl", got[0]["P"][-3:])
@@ -973,7 +1017,10 @@ def selftest():
     bw = run(buildings=[Polygon([(120, 6.9), (140, 6.9), (140, 20), (120, 20)])])[1]
     assert bw["main piece refused: within 0.5 m of a building"] == 1, bw
     lw = run(lots=[Polygon([(104, 5), (160, 5), (160, 30), (104, 30)])])[1]
-    assert lw["main piece refused: a fifth or more inside private lots"] == 1, lw
+    assert lw["main piece refused: a fifth or more inside private lots"] == 1 and not lw["main read dropped: inside a private lot"], lw
+    # H-A2v V_LOT: a lot from y 4 puts the north-east reads (y 6.75) 2.75 m inside it: dropped read by read (the line no longer bulges into yards)
+    lo_, lw = run(lots=[Polygon([(104, 4), (160, 4), (160, 30), (104, 30)])])
+    assert lw["main read dropped: inside a private lot"] > 0 and not [m for m in lo_ if m["road"] == "main" and min(x for x, y in m["P"]) > 104 and m["P"][0][1] > 0], lw
     # divided road: centrelines y=+-5, raised median |y|<1.5 with an opening at x 40..50, kerbs at |y|=9: each chain's median-facing side is drawn
     # (road "median") and the two faces either side of the opening are closed by rounded noses
     g = kerbpcw.Ground("/nonexistent")
