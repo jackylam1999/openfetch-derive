@@ -50,6 +50,10 @@ STUB_MIN, STUB_READS, FIL_TURN = 6.0, 4, 150.0
 FIL_MAXTURN, FIL_RMIN, ON_KERB = 100.0, 3.0, 0.5   # H-A2g: a fillet turns < 100 deg in all (S-bends count twice) on a radius >= 3 m; a stub is
                                                   # used only when its far end lies on a kerb or a new side within 0.5 m
 F1_D = 15.0   # H-A2g: a read within this of a motorway centreline needs JMIN reads in both 20 m neighbours (the batter beside fh 1)
+BEYOND_W, BEYOND_MIN, BEYOND_SHARE, BEYOND = 10.0, 4, 0.5, (2.0, 4.0)
+# H-A2i: a kerb face does not fall away beyond it; a road crown does. Per 10 m window of a side, stations with ground are checked (median ground
+# 2-4 m beyond the read >= ground at the read); a window with >= 4 checked and < 50 % passing is cut (the end rules then end or trim the cut);
+# fewer than 4 checked: unchanged. Known-answer: keeps 99.7 % of <= 1 m sides, cuts the crown medians (pack v7 14/16/22/25) to 0.5-17 %.
 MAIN_FH, CROSS_FH = (2, 4), (2, 6)   # fh 1 (motorways): barriers, not kerbs (H-A2b, 2 Dec 2026)
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
@@ -235,7 +239,23 @@ class Main:
             return "loops"
         return None
 
-    def side_pieces(self, s, C, N, e, sg, existing, ET, lmin=RUN_MIN, nmin=0, win=True, tag="main"):
+    def beyond_cut(self, s, H, mid, e, sg, keep, tag):
+        """H-A2i: cut the 10 m windows whose checked reads mostly fall away beyond (a crown, not a kerb face)"""
+        if H is None or BEYOND_W <= 0:
+            return keep
+        ok = np.full(len(s), np.nan)
+        for j in np.flatnonzero(keep):
+            prof = H[j, mid:] if sg > 0 else H[j, mid::-1]; k = e[j] / DT
+            h0 = prof[max(int(round(k - 0.25 / DT)), 0):int(round(k + 0.25 / DT)) + 1]; hf = prof[int(round(k + BEYOND[0] / DT)):int(round(k + BEYOND[1] / DT)) + 1]
+            if np.isfinite(h0).any() and np.isfinite(hf).any():
+                ok[j] = float(np.nanmedian(hf) >= np.nanmedian(h0))
+        for w0 in np.arange(s[0], s[-1] + 1e-9, BEYOND_W):
+            m = keep & (s >= w0) & (s < w0 + BEYOND_W); j = ok[m][np.isfinite(ok[m])]
+            if len(j) >= BEYOND_MIN and j.mean() < BEYOND_SHARE:
+                keep = keep & ~m; self.why[f"{tag} window cut: falls away beyond (crown, not a kerb face)"] += 1
+        return keep
+
+    def side_pieces(self, s, C, N, e, sg, existing, ET, lmin=RUN_MIN, nmin=0, win=True, tag="main", H=None, mid=None):
         """station runs that pass the stretch and piece guards: [(stations, points)]"""
         keep = np.isfinite(e) & (e >= E_MIN) & (e <= E_MAX)
         if self.LBT is not None and keep.any():          # H-A2d: a read on a lot front (fence, garden wall, higher lot) is not the kerb
@@ -250,6 +270,7 @@ class Main:
                 if ((sk >= s[j] - JW) & (sk < s[j] - 0.5)).sum() < JMIN or ((sk > s[j] + 0.5) & (sk <= s[j] + JW)).sum() < JMIN:
                     drop.append(j)
             keep[drop] = False; self.why[f"{tag} read dropped: beside a motorway without reads in both 20 m neighbours"] += len(drop)
+        keep = self.beyond_cut(s, H, mid, e, sg, keep, tag)
         out = []
         for r in runs(s, keep, lmin=lmin, nmin=nmin, win=win):
             k = np.zeros(len(s), bool); k[r] = True; P = self.place(s, C, N, e, sg, k); why = self.guard_pts(P, existing, ET)
@@ -298,7 +319,7 @@ class Main:
             why["main stations"] += len(s); why["main km walked"] += G.length / 1000
             for sg in (1, -1):
                 why["main side stations with a read"] += int(np.isfinite(E[sg]).sum())
-                for st_, P in self.side_pieces(s, C, N, E[sg], sg, self.KL, ET):
+                for st_, P in self.side_pieces(s, C, N, E[sg], sg, self.KL, ET, H=H, mid=mid):
                     mains.append(dict(G=G, ids=ids, sg=sg, s=st_, P=P, C=C, N=N, S=s, dx=dx[sg]))
             for ring in self.medians(s, C, N, H, mid, dx, E[-1], E[1]):
                 mains.append(dict(ring=ring[0], w=ring[1]))
@@ -355,7 +376,7 @@ class Main:
                         s, C, N, H, mid, dx = self.profiles(S, ids, s0=2.0)
                         for sg in (1, -1):
                             e = self.offsets(H, mid, dx[sg], sg)
-                            for st_, P in self.side_pieces(s, C, N, e, sg, existing, ET, lmin=STUB_MIN, nmin=STUB_READS, win=False, tag="stub"):
+                            for st_, P in self.side_pieces(s, C, N, e, sg, existing, ET, lmin=STUB_MIN, nmin=STUB_READS, win=False, tag="stub", H=H, mid=mid):
                                 out.append(dict(P=P, road="stub", s=st_)); break
         return out
 
@@ -679,6 +700,25 @@ def selftest():
     nside = lambda w: [p for p in w.pieces if p["road"] == "main" and min(y for x, y in p["P"]) > 0]
     w1 = Main(roads[:1], ground_short(), [], bx); w1.build(); w2 = Main(roads[:1] + [fw], ground_short(), [], bx); w2.build()
     assert len(nside(w1)) == 1 and not nside(w2) and w2.why["main read dropped: beside a motorway without reads in both 20 m neighbours"] > 0, (w1.why, w2.why)
+    # H-A2i: crown vs kerb. A road drawn as two directional centrelines (y 0 and y -12) with no median: the crown crest 0.2 m high at y -6 (rises
+    # from y -4.5 / -7.5, as at pack v7 16 and 25); kerbs at y 7 and y -19. Without the window check the crest is read as each chain's median-facing side; with it both are cut
+    # and the two kerb sides stay whole.
+    def ground_crown():
+        g = kerbpcw.Ground("/nonexistent")
+        for i in (-1, 0):
+            for j in (-1, 0):
+                X, Y = np.meshgrid(i * 1000 + c, j * 1000 + c); z = np.clip(0.2 - np.abs(Y + 6) * 0.2 / 1.5, 0, None); z = np.where((Y >= 7) | (Y <= -19), 0.15, z)
+                g.mem[(i, j)] = z.astype(np.float32)
+        return g
+    two = [({"OBJECTID": 21, "functionhierarchy": 3, "roadontype": 1, "roadnameoid": 21}, LineString([(-60, 0), (160, 0)])),
+           ({"OBJECTID": 22, "functionhierarchy": 3, "roadontype": 1, "roadnameoid": 21}, LineString([(160, -12), (-60, -12)]))]
+    global BEYOND_W
+    inner = lambda w: [p for p in w.pieces if p["road"] in ("main", "median") and -11 < np.mean([y for x, y in p["P"]]) < -1]
+    outer = lambda w: sum(LineString(p["P"]).length for p in w.pieces if p["road"] == "main" and not -11 < np.mean([y for x, y in p["P"]]) < -1)
+    BEYOND_W = 0.0; w0 = Main(two, ground_crown(), [], bx); w0.build(); BEYOND_W = 10.0
+    w1 = Main(two, ground_crown(), [], bx); w1.build()
+    assert inner(w0) and not inner(w1) and w1.why["main window cut: falls away beyond (crown, not a kerb face)"] > 0, (w0.why, w1.why)
+    assert outer(w1) > 400 and abs(outer(w1) - outer(w0)) < 1, ("kerb sides kept whole", outer(w0), outer(w1))
     # H-A2e: the south kerb jogs out 2 m at x 60 with no reads x 52..68 (a bus bay mouth); a side street meeting from the NORTH at x 60 and a
     # path (fh 9) across the south side at x 60 do not stop the jog; a street meeting from the south does
     def ground_jog():
