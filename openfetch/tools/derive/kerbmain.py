@@ -84,6 +84,10 @@ MC_FH, MC_ANG, MC_OVER, MC_HW = int(os.environ.get("KERBMAIN_MC_FH", 7)), 45.0, 
 # the crossing both ways, runs across that street's mouth: the stretch nearer that centreline than its measured half-width on each side
 # (default MC_HW when unread) is cut out, so each piece ends at the cross street's kerb line (pack v13 28: a line straight across a
 # side-street mouth mid-line; Jacky: kerbs return into lane mouths, never across). env KERBMAIN_MC_FH: lab A/B only (9 adds driveways/lanes).
+CURL_IN, CURL_L, CURL_STEP = 20.0, 8.0, 8.0
+# H-A2t (2 Dec 2026): a kerb return turns AWAY from the road; an end whose last CURL_L m turns toward its own road by more than CURL_IN deg
+# against the CURL_L m before is a hook into the carriageway (pack v15 26: 34 deg into the intersection), cut back CURL_STEP m (the tip) at a time
+# until it is not. Known-answer v16: > 20 deg flags 14 of 924 ends, 0 of 439 ends on the council kerb, 4 of 15 whose tip leaves it.
 MAIN_FH, CROSS_FH = (2, 4), (2, 6)   # fh 1 (motorways): barriers, not kerbs (H-A2b, 2 Dec 2026)
 STEP_LO = float(os.environ.get("KERBMAIN_GSTEP_LO", 0.07))
 # H-A2r (2 Dec 2026): a main-road kerb rise from 7 cm (kerbstate GSTEP 10 cm stays for MR1). 22 % of North Sydney + CBD side-stations had no
@@ -625,7 +629,7 @@ class Main:
                     out.pop(i); why["end rule: line blanked (no mouth to trim back to)"] += 1; why["end rule: km blanked"] += L.length / 1000
                 else:
                     out[i] = dict(out[i], P=[tuple(c[:2]) for c in cut.coords]); why["end rule: trimmed back to a mouth"] += 1; why["end rule: km trimmed"] += (L.length - cut.length) / 1000
-        out = self.mouth_trim(self.mouth_cut(out))
+        out = self.curl_cut(self.mouth_trim(self.mouth_cut(out)))
         short = [m for m in out if m["P"][0] != m["P"][-1] and LineString(m["P"]).length < RUN_MIN]
         why["end rule: leftover under 20 m dropped"] += len(short); out = [m for m in out if not any(m is x for x in short)]
         for i, k, kind in self.free_ends(out):
@@ -775,6 +779,33 @@ def _mouth_cut(self, out):
     return res
 
 
+def _inward(self, L, k):
+    """degrees the last CURL_L m of end k of L turn toward the road (the nearest street centreline), against the CURL_L m before"""
+    q = lambda s: np.array(L.interpolate(s if k == 0 else L.length - s).coords[0][:2])
+    a, b, c = q(2 * CURL_L), q(CURL_L), q(0); v1 = unit(b - a); v2 = unit(c - b)
+    turn = np.degrees(np.arctan2(v1[0] * v2[1] - v1[1] * v2[0], v1 @ v2))
+    W = self.WG[self.WT.nearest(Point(*b))]; cc = np.array(W.interpolate(W.project(Point(*b))).coords[0][:2]); r = cc - b
+    return turn * np.sign(v1[0] * r[1] - v1[1] * r[0])
+
+
+def _curl_cut(self, out):
+    """H-A2t: ends hooking toward their own road cut back (see CURL_IN)"""
+    if not self.WG:
+        return out
+    for i, k, kind in self.free_ends(out):
+        if kind == "box edge" or out[i].get("road") == "median":
+            continue
+        L = LineString(out[i]["P"]); L0 = L.length
+        while L.length > RUN_MIN + 2 * CURL_L and self._inward(L, k) > CURL_IN:
+            L = shapely.ops.substring(L, 0, L.length - CURL_STEP) if k == -1 else shapely.ops.substring(L, CURL_STEP, L.length)
+        if L.length < L0:
+            out[i] = dict(out[i], P=[tuple(c[:2]) for c in L.coords]); self.why["curl cut: end hooking toward its road cut back"] += 1
+            self.why["curl cut: m"] = round(self.why["curl cut: m"] + L0 - L.length, 1)
+    return out
+
+
+Main._inward = _inward
+Main.curl_cut = _curl_cut
 Main._cross_hw = _cross_hw
 Main.mouth_cut = _mouth_cut
 Main.mouth_trim = _mouth_trim
@@ -873,6 +904,11 @@ def selftest():
     tt = np.arange(0, WALK + 1e-9, DT); h8 = np.where(tt >= 5.0, 0.08, 0.0); h5 = np.where(tt >= 5.0, 0.05, 0.0)
     assert abs(walk(h8, np.inf)[0] - 5.0) < 0.6 and not np.isfinite(walk(h5, np.inf)[0]), ("H-A2r low kerb", walk(h8, np.inf)[0], walk(h5, np.inf)[0])
     assert ks.first_rise(h8) is None, "kerbstate (MR1) keeps its 10 cm step"
+    # H-A2t: a north-side end curling toward the road (y 6.75 -> 1) is cut back to the straight; one turning away (a return up x 96) stays
+    curl = [(x, 6.75) for x in range(0, 61, 2)] + [(62.0, 6.0), (64.0, 4.5), (65.5, 2.5), (66.0, 1.0)]
+    got = wf.curl_cut([dict(P=curl, road="main")]); assert max(x for x, y in got[0]["P"]) < 63 and min(y for x, y in got[0]["P"]) > 5.5, ("H-A2t curl", got[0]["P"][-3:])
+    ret = [(x, 6.75) for x in range(0, 61, 2)] + [(62.0, 7.5), (64.0, 9.0), (65.5, 11.0), (66.0, 13.0)]
+    assert len(wf.curl_cut([dict(P=ret, road="main")])[0]["P"]) == len(ret), "H-A2t: a return away from the road stays"
     # H-A2q: a north-side line straight across the side-street mouth (pack v13 28) is cut into two pieces ending at the side street's kerbs x 96 / 104
     got = wf.mouth_cut([dict(P=[(40.0, 6.75), (160.0, 6.75)], road="main")])
     assert len(got) == 2 and 91.5 < max(x for x, y in got[0]["P"]) <= 92.01 and 107.99 <= min(x for x, y in got[1]["P"]) < 108.5, ("H-A2q mouth cut", [g["P"] for g in got])
