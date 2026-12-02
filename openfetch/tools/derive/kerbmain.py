@@ -1,7 +1,7 @@
 """Main-road kerb sides and raised medians placed from the LiDAR kerb rise alone (kerb lead A2, H-A2a, 2 Dec 2026). City of Sydney and
 North Sydney publish no kerb or footpath lines, so kerbstate.py (MR1) has no council end to anchor on; the OpenFetch traced kerbs there are
 closed block rings. Here the rise walk MR1 already trusts to JUDGE a side (kerbstate.first_rise) PLACES it, station by station:
-  stations  every STEP m on each main chain (NSW centrelines functionhierarchy 1-4, roadontype 1, segments of one road name merged); at each a
+  stations  every STEP m on each main chain (NSW centrelines functionhierarchy MAIN_FH 2-4, roadontype 1, segments of one road name merged); at each a
             walk square to the chain on both sides; offset e = where the first rise of 0.10-0.35 m is steepest (the 0.5 m grid's step), put
             kerbpcw.P_SHIFT m road-side so it sits on the OpenFetch traces' footing. nan: no rise, no ground, or another street centreline
             crossed first (a side-street mouth). A raised strip that falls back to road level within MED_W m (a median) is stepped over;
@@ -12,15 +12,17 @@ closed block rings. Here the rise walk MR1 already trusts to JUDGE a side (kerbs
             ALONG_D, crossing an existing kerb; per piece (refused whole): within BLD_D of a building, LOT_SHARE or more inside private lots, loops
   jogs      two pieces on one side, gap <= JOG_GAP m, no street between, nothing alongside: a straight taper (road "join")
   ends      each free end is closed by a tangent cubic fillet (road "join", <= END_R m) onto an existing kerb or another new line that crosses no
-            centreline, kerb or building; the first STUB_L m of every cross street (fh 1-6) are walked too and a stub (road "stub") is kept
+            centreline, kerb or building; the first STUB_L m of every cross street (fh 2-6) are walked too and a stub (road "stub") is kept
             only when a fillet lands on it. End rule (lead, 2 Dec): a mid-block free end is closed onto a kerb within END_CLOSE m or the
             line is trimmed back to where its end would be a mouth end (a cross-street centreline within MOUTH_D that it points at, the
             last 6 m straight); nothing left: blank. Pieces meeting end to end are output as one line (parts property)
   medians   a raised strip 0.8-8 m wide inside the carriageway on MED_RUN consecutive stations: both faces and rounded noses, one ring (road
             "median"), refused under MED_AREA m2 (kerbreview loop) or alongside an existing kerb
     python3 kerbmain.py out.geojson --roads roads.json|dir --ground grid_dir --kerbs kerbs.geojson[.gz] --box x0,y0,x1,y1 [--box ...]
-        [--tram railways.json (NSW Railway layer 7)] [--buildings rings.json (EPSG:7856)] [--lots lots.json|dir] [--why why.json] [--ends open-ends.json] [--pieces pieces.geojson (before merging)]
+        [--tram railways.json (NSW Railway layer 7)] [--buildings rings.json (EPSG:7856)] [--lots lots.json|dir] [--why why.json] [--ends open-ends.json] [--pieces pieces.geojson (before merging)] [--fh 2,4]
     python3 kerbmain.py --selftest
+  fh 1    motorways (functionhierarchy 1) carry barriers, not kerbs (lead, 2 Dec 2026): never a main chain or a stub; their centrelines
+          still stop a walk. --fh lo,hi widens the main classes (known-answer test H-A2b runs 2,6).
 Inputs EPSG:7856 (kerbs may be lon/lat 7844). Output lon/lat EPSG:7844 LineStrings: id, len, road (main|median|stub|join), source "model".
 """
 import collections, glob, gzip, json, os, sys, warnings
@@ -41,6 +43,7 @@ MED_W, MED_RUN, LEVEL, MED_AREA = (0.8, 8.0), 5, 0.10, 30.0
 FOLD_MIN = 2.5   # kerbreview FOLD_D: two faces of one outline nearer than this read as a fold or dup (hard flags), so a drawn median outline
                  # (ring or nose) needs this width, and two new lines this close are one too many whichever way they face (A2 G3, 2 Dec 2026)
 STUB_MIN, STUB_READS, FIL_TURN = 6.0, 4, 150.0
+MAIN_FH, CROSS_FH = (2, 4), (2, 6)   # fh 1 (motorways): barriers, not kerbs (H-A2b, 2 Dec 2026)
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 
@@ -122,18 +125,19 @@ def unit(v):
 
 
 class Main:
-    def __init__(self, roads, ground, kerbs, boxes, tram=(), buildings=(), lots=()):
+    def __init__(self, roads, ground, kerbs, boxes, tram=(), buildings=(), lots=(), fh=MAIN_FH):
         self.G = ground; self.why = collections.Counter(); self.open_ends = []; self.boxes = boxes; self.area = unary_union([box(*b) for b in boxes])
         st = [(p, g) for p, g in roads if int(p.get("roadontype", 1)) == 1]
         self.WL = [(p.get("OBJECTID"), q) for p, g in st if int(p.get("functionhierarchy", 9)) <= 7 for q in ks.parts(g)]
         self.WG = [q for _, q in self.WL]; self.WT = STRtree(self.WG)
-        MM = [(p.get("OBJECTID"), q) for p, g in st if 1 <= int(p.get("functionhierarchy", 9)) <= 4 for q in ks.parts(g)]
+        fh = (max(fh[0], 2), fh[1]); self.fh = fh
+        MM = [(p.get("OBJECTID"), q) for p, g in st if fh[0] <= int(p.get("functionhierarchy", 9)) <= fh[1] for q in ks.parts(g)]
         self.MI = [o for o, _ in MM]; self.MG = [q for _, q in MM]; self.MT = STRtree(self.MG)
         self.KL = [q for g in kerbs for q in ks.parts(g) if q.length > 0.5]; self.new = []
         self.tram = list(tram); self.TT = STRtree(self.tram) if self.tram else None
         self.BL = list(buildings); self.BT = STRtree(self.BL) if self.BL else None
         self.LL = list(lots); self.LT = STRtree(self.LL) if self.LL else None
-        self.chains = self._chains(st, lambda f: 1 <= f <= 4); self.cross = self._chains(st, lambda f: 1 <= f <= 6, clip=False)
+        self.chains = self._chains(st, lambda f: fh[0] <= f <= fh[1]); self.cross = self._chains(st, lambda f: CROSS_FH[0] <= f <= CROSS_FH[1], clip=False)
 
     def _chains(self, st, keep, clip=True):
         grp = collections.defaultdict(list)
@@ -586,6 +590,11 @@ def selftest():
     wd = Main(dv, g, [], bx); md = wd.build()
     assert sum(1 for p in wd.pieces if p["road"] == "median") == 4 and wd.why["median opening closed by a nose"] == 2, (wd.why, [p["road"] for p in wd.pieces])
     assert sum(1 for m in md if m["road"] == "median") == 2 and not any(m["P"][0] == m["P"][-1] for m in md), "two median outlines, no extra ring"
+    # a motorway (fh 1) with the same kerbs: no line, not even with --fh 1,6 (barriers, not kerbs); fh 5 drawn only when asked (--fh 2,6)
+    mw = [(dict(p, functionhierarchy=1), g) for p, g in roads[:1]]
+    assert not Main(mw, ground(), [], bx).build() and not Main(mw, ground(), [], bx, fh=(1, 6)).build(), "motorway drawn"
+    lo = [(dict(p, functionhierarchy=5), g) for p, g in roads[:1]]
+    assert not Main(lo, ground(), [], bx).build() and len(Main(lo, ground(), [], bx, fh=(2, 6)).build()) >= 2, "fh 5 with --fh 2,6"
     # kerbstate's own rise test is unchanged (shared helper)
     assert ks.selftest() == 0
     print("kerbmain selftest pass", dict(why))
@@ -610,7 +619,8 @@ def main(a):
     tram = [g for p, g in read_any(opt("--tram"), bb) if int(p.get("classsubtype") or 0) == 2] if opt("--tram") else []
     B = box(*bb); bld = [q for q in (Polygon(r) for r in json.load(open(opt("--buildings")))) if q.intersects(B)] if opt("--buildings") else []
     lots = [g for p, g in read_any(opt("--lots"), bb)] if opt("--lots") else []
-    w = Main(roads, kerbpcw.Ground(opt("--ground")), kerbs, boxes, tram, bld, lots); got = w.build()
+    fh = tuple(int(v) for v in opt("--fh").split(",")) if opt("--fh") else MAIN_FH
+    w = Main(roads, kerbpcw.Ground(opt("--ground")), kerbs, boxes, tram, bld, lots, fh); got = w.build()
     if opt("--pieces"):
         json.dump({"type": "FeatureCollection", "features": feats(w.pieces)}, open(opt("--pieces"), "w"))
     json.dump({"type": "FeatureCollection", "features": feats(got)}, open(out, "w"))

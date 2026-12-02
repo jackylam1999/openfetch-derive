@@ -3,7 +3,10 @@
 council: parramatta | canterbury-bankstown. Facts per council are in the openfetch data registry (data/sources/nsw/*.json):
   parramatta            Data.NSW Hosted/Parramatta_Council_Data_1 layer 2 kerbs, layer 4 footpaths 2018 (shapes); stored GDA94
                         (served 4283, shift client): fetched as 4283 and moved to GDA2020 here. Park paths (field park set) left out.
-  canterbury-bankstown  Kerb_Condition_1_5 and Footpath_Condition_1_5 (lines, stored 4283, served 4326, shift client); a footpath
+  canterbury-bankstown  Kerb_Condition_1_5 and Footpath_Condition_1_5 (lines, stored 4283, served 4326, shift client): asked for outSR
+                        4326 (the stored numbers) and moved 4283 -> GDA2020 here. Asked for outSR 4283 the AGOL server itself moves them
+                        0.48 m W / 1.42 m S first, so the client shift only undid it and the kerbs sat one datum shift SW (H-A2b, 2 Dec 2026,
+                        P-0254); a footpath
                         line is widened 0.6 m each side into a shape; the verge is measured at the corners so its width is absorbed.
 Writes kerb.json, foot.json, roads.json, rail.json. Attributes are dropped except the few the tools read (no inspector names).
 """
@@ -16,17 +19,18 @@ COUNCILS = {
     "parramatta": {"kerb": ("https://portal.data.nsw.gov.au/arcgis/rest/services/Hosted/Parramatta_Council_Data_1/FeatureServer/2", 4283),
                    "foot": ("https://portal.data.nsw.gov.au/arcgis/rest/services/Hosted/Parramatta_Council_Data_1/FeatureServer/4", 4283),
                    "keep_foot": lambda p: not (p.get("park") or "").strip(), "widen": 0},
-    "canterbury-bankstown": {"kerb": ("https://services2.arcgis.com/Ax17MufLaTdpFneh/arcgis/rest/services/Kerb_Condition_1_5/FeatureServer/0", 4283),
-                             "foot": ("https://services2.arcgis.com/Ax17MufLaTdpFneh/arcgis/rest/services/Footpath_Condition_1_5/FeatureServer/0", 4283),
+    "canterbury-bankstown": {"kerb": ("https://services2.arcgis.com/Ax17MufLaTdpFneh/arcgis/rest/services/Kerb_Condition_1_5/FeatureServer/0", 4283, 4326),
+                             "foot": ("https://services2.arcgis.com/Ax17MufLaTdpFneh/arcgis/rest/services/Footpath_Condition_1_5/FeatureServer/0", 4283, 4326),
                              "keep_foot": lambda p: True, "widen": 0.6},
 }
 KEEP = ("functionhierarchy", "roadontype", "classsubtype", "park")
 
 
-def query(url, bbox, srcsr):
+def query(url, bbox, srcsr, outsr=None):
+    """features in EPSG:7856; srcsr = the CRS the numbers are in (registry 'stored'), outsr = what to ask the server for (registry 'served')"""
     feats, off = [], 0
     while True:
-        p = dict(where="1=1", geometry=",".join(map(str, bbox)), geometryType="esriGeometryEnvelope", inSR=4326, outSR=srcsr,
+        p = dict(where="1=1", geometry=",".join(map(str, bbox)), geometryType="esriGeometryEnvelope", inSR=4326, outSR=outsr or srcsr,
                  spatialRel="esriSpatialRelIntersects", outFields="*", f="geojson", resultOffset=off, resultRecordCount=1000)
         for k in range(5):
             try:
@@ -52,8 +56,8 @@ def query(url, bbox, srcsr):
 def main(a):
     c = COUNCILS[a[0]]; bbox = [float(x) for x in a[1].split(",")]; d = a[2].rstrip("/")
     save = lambda n, F: json.dump({"type": "FeatureCollection", "features": F}, open(f"{d}/{n}", "w"))
-    save("kerb.json", query(c["kerb"][0], bbox, c["kerb"][1]))
-    foot = [f for f in query(c["foot"][0], bbox, c["foot"][1]) if c["keep_foot"](f["properties"])]
+    save("kerb.json", query(*c["kerb"][:1], bbox, *c["kerb"][1:]))
+    foot = [f for f in query(*c["foot"][:1], bbox, *c["foot"][1:]) if c["keep_foot"](f["properties"])]
     if c["widen"]:
         foot = [{"type": "Feature", "properties": {}, "geometry": mapping(shape(f["geometry"]).buffer(c["widen"], cap_style="flat"))} for f in foot]
     save("foot.json", foot); save("roads.json", query(NSW + "/5", bbox, 7844)); save("rail.json", query(NSW + "/7", bbox, 7844))
