@@ -63,6 +63,20 @@ EZ_FIT, EZ_STRAIGHT, EZ_MISS, EZ_TURN, EZ_RET = 30.0, 0.4, 1.5, 15.0, 15.0
 EX_MISS, EX_RUN, EX_R, EX_FROM, EX_PHI, EX_BLD, EX_NEAR = 1.5, 12.0, 6.0, 12.0, 160.0, 0.5, 2.5   # EX_NEAR = kerbreview INSIDE_D (2.5 m); an extension may not tip a council kerb over INSIDE_SHARE   # EX_BLD: --buildings (Overture footprints, EPSG:7856 rings json)
 
 
+def first_rise(H, i0=None, DT=0.25):
+    """index of the first kerb rise on a ground profile H sampled every DT m walking out from a street centreline (from 2 m, or from i0): a rise of
+    GSTEP m between the 1 m before and the 0.5-1.5 m after, skipped when the ground 1.5-2.5 m on falls back 6 cm or more (an island or median);
+    None when there is none. Shared by rise_offsets (judging a side) and kerbmain.py (placing a main-road side)"""
+    for i in range(int(2.0 / DT) if i0 is None else max(i0, 4), len(H) - 10):
+        lo, hi = H[i - 4:i], H[i + 2:i + 6]
+        if np.isfinite(lo).sum() >= 2 and np.isfinite(hi).sum() >= 2 and GSTEP[0] <= np.nanmedian(hi) - np.nanmedian(lo) <= GSTEP[1]:
+            back = H[i + 6:i + 10]
+            if np.isfinite(back).sum() >= 2 and np.nanmedian(back) - np.nanmedian(hi) <= -0.06:
+                continue
+            return i
+    return None
+
+
 def parts(g):
     return list(g.geoms) if g.geom_type.startswith("Multi") or g.geom_type == "GeometryCollection" else [g]
 
@@ -350,16 +364,10 @@ class World:
             tv = (b - a) / max(np.hypot(*(b - a)), 1e-9)
             if dq < 1.5 or abs((v / dq) @ tv) > 0.5:
                 out.append((s, np.nan)); continue
-            u = v / dq; tt = np.arange(0, dq + 6, DT); H = self.ground.height(C[0] + u[0] * tt, C[1] + u[1] * tt); e = np.nan
+            u = v / dq; tt = np.arange(0, dq + 6, DT); H = self.ground.height(C[0] + u[0] * tt, C[1] + u[1] * tt)
             if np.isfinite(H).mean() < 0.3:
                 out.append((s, np.nan)); continue
-            for i in range(int(2.0 / DT), len(H) - 10):
-                lo, hi = H[i - 4:i], H[i + 2:i + 6]
-                if np.isfinite(lo).sum() >= 2 and np.isfinite(hi).sum() >= 2 and GSTEP[0] <= np.nanmedian(hi) - np.nanmedian(lo) <= GSTEP[1]:
-                    back = H[i + 6:i + 10]
-                    if np.isfinite(back).sum() >= 2 and np.nanmedian(back) - np.nanmedian(hi) <= -0.06:
-                        continue
-                    e = tt[i] + 0.25; break
+            i = first_rise(H); e = np.nan if i is None else tt[i] + 0.25
             out.append((s, dq - e))
         return np.array(out).reshape(-1, 2)
 
