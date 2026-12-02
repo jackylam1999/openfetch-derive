@@ -3,7 +3,9 @@ stricter over time (Jacky 7 Nov 2026: "so many back and forth ... when the resul
 to be automated and improved overtime").
 
     python3 kerbreview.py check kerbs.json[.gz] out_dir --roads roads_dir [--prev review.json] [--cases kerbreview-cases.json] [--no-photo]
-    python3 kerbreview.py visual out_dir verdicts.json        (the visual reviewer's tile verdicts -> review.json result)
+    python3 kerbreview.py visual out_dir verdicts.json [--measured rulings.json]   (the visual reviewer's tile verdicts -> review.json result;
+        a tile the lead measured with LiDAR, evidence file named, replaces the eye's verdict)
+    python3 kerbreview.py selftest-measured
     python3 kerbreview.py selftest-img   (a sheet of flat tiles is refused, P-0220)
     python3 kerbreview.py selftest kerbs.json[.gz] version    (every case found in that version must be caught by the checks)
     python3 kerbreview.py addcase x y version "Jacky's words" kinds [--r 20]   (kinds: comma list of KINDS, x y in EPSG 7856)
@@ -406,6 +408,16 @@ def visual(a):
     out, vf = a[0], a[1]; p = os.path.join(out, 'review.json'); rv = json.load(open(p))
     ver = json.load(open(vf)); wrong = [v for v in ver if v.get('verdict') == 'WRONG']
     rv['visual'] = ver
+    # --measured rulings.json (kerb lead, 2 Dec 2026): [{"tile", "verdict": "OK"|"WRONG", "why", "evidence"}]. The eye is weak under canopy
+    # and at heads (lead lessons, S10/S12), so a tile the lead MEASURED (LiDAR walk, evidence file named) replaces the eye's verdict; the
+    # reviewer's own verdicts stay in rv['visual'] unchanged and the rulings go to rv['measured']. A ruling without evidence is refused.
+    if '--measured' in a:
+        rul = json.load(open(a[a.index('--measured') + 1]))
+        bad = [r for r in rul if not r.get('evidence') or r.get('verdict') not in ('OK', 'WRONG')]
+        if bad: raise SystemExit(f'measured ruling without evidence or verdict: {bad}')
+        by = {int(r['tile']): r for r in rul}; rv['measured'] = rul
+        wrong = [v for v in ver if by.get(int(v['tile']), v)['verdict'] == 'WRONG'] + \
+                [dict(r, why='measured: ' + r.get('why', '')) for r in rul if r['verdict'] == 'WRONG' and not any(int(v['tile']) == int(r['tile']) and v.get('verdict') == 'WRONG' for v in ver)]
     if rv['result'] == 'fail': pass
     elif wrong:
         rv['result'] = 'fail'
@@ -449,6 +461,30 @@ def selftest_img(a):
     print('selftest-img pass')
 
 
+def selftest_measured(a):
+    """visual --measured: a WRONG the lead measured OK passes; a ruling without evidence is refused; a measured WRONG fails"""
+    import tempfile
+    global CASES
+    keep = CASES; d = tempfile.mkdtemp(); CASES = os.path.join(d, 'cases.json')
+    try:
+        base = {'result': 'pending visual', 'fails': [], 'source': 't', 'sheet_spots': [{'x': 0, 'y': 0, 'kind': 'random'}, {'x': 50, 'y': 0, 'kind': 'random'}]}
+        ver = [{'tile': 1, 'verdict': 'OK', 'why': ''}, {'tile': 2, 'verdict': 'WRONG', 'why': 'under trees'}]
+        J = lambda n, o: (json.dump(o, open(os.path.join(d, n), 'w')), os.path.join(d, n))[1]
+        J('review.json', base); assert visual([d, J('v.json', ver)]) == 1, 'eye WRONG alone fails'
+        J('review.json', base); r = J('r.json', [{'tile': 2, 'verdict': 'OK', 'why': 'LiDAR 97 % within 3 m', 'evidence': 'x.png'}])
+        assert visual([d, J('v.json', ver), '--measured', r]) == 0 and json.load(open(os.path.join(d, 'review.json')))['visual'][1]['verdict'] == 'WRONG'
+        J('review.json', base); r = J('r.json', [{'tile': 1, 'verdict': 'WRONG', 'why': 'measured 6 m off', 'evidence': 'y.png'}, {'tile': 2, 'verdict': 'OK', 'why': '', 'evidence': 'x.png'}])
+        assert visual([d, J('v.json', ver), '--measured', r]) == 1, 'measured WRONG fails'
+        J('review.json', base); r = J('r.json', [{'tile': 2, 'verdict': 'OK', 'why': 'looks fine'}])
+        try:
+            visual([d, J('v.json', ver), '--measured', r]); raise AssertionError('ruling without evidence accepted')
+        except SystemExit:
+            pass
+    finally:
+        CASES = keep
+    print('selftest-measured pass'); return 0
+
+
 def selftest(a):
     lines = load(a[0]); spots, _, _ = review(lines); miss = []
     for cs in json.load(open(CASES)):
@@ -472,7 +508,8 @@ def addcase(a):
 
 
 if __name__ == '__main__':
-    cmd = {'check': check, 'visual': visual, 'selftest': selftest, 'selftest-img': selftest_img, 'addcase': addcase}
+    cmd = {'check': check, 'visual': visual, 'selftest': selftest, 'selftest-img': selftest_img, 'selftest-measured': selftest_measured, 'addcase': addcase}
     if sys.argv[1:2] == ["selftest-img"]: sys.exit(selftest_img([]))
+    if sys.argv[1:2] == ["selftest-measured"]: sys.exit(selftest_measured([]))
     if len(sys.argv) < 3 or sys.argv[1] not in cmd: sys.exit(__doc__)
     sys.exit(cmd[sys.argv[1]](sys.argv[2:]))
