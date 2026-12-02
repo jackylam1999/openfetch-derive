@@ -263,6 +263,10 @@ class Main:
             near = np.unique(self.LBT.query(shapely.points(R), predicate="dwithin", distance=LOT_FRONT_D)[0])
             keep[r[near]] = False; self.why[f"{tag} read dropped: within {LOT_FRONT_D:g} m of a lot boundary"] += len(near)
         keep &= np.abs(np.nan_to_num(e - roll(np.where(keep, e, np.nan), MED_N), nan=99)) <= MED_TOL
+        if self.F1T is not None and keep.any():          # H-A2k: a read nearer a motorway centreline than its own is the batter, not this kerb
+            r = np.flatnonzero(keep); R = C[r] + sg * N[r] * e[r][:, None]; F1 = self.F1T.geometries
+            d1 = np.array([F1[self.F1T.nearest(shapely.points(p))].distance(shapely.points(p)) for p in R]); bad = r[d1 < e[r]]
+            keep[bad] = False; self.why[f"{tag} read dropped: nearer a motorway centreline than its own"] += len(bad)
         if self.F1T is not None and keep.any():          # H-A2g: beside a motorway a read needs JMIN reads in both 20 m neighbours (batter edges)
             r = np.flatnonzero(keep); R = C[r] + sg * N[r] * e[r][:, None]; sk = s[keep]; drop = []
             for i in np.unique(self.F1T.query(shapely.points(R), predicate="dwithin", distance=F1_D)[0]):
@@ -690,6 +694,12 @@ def selftest():
         wl = Main(roads, ground(), [], bx, lots=[Polygon([(106, y0), (160, y0), (160, 40), (106, 40)])]); wl.build()
         ne = [p for p in wl.pieces if p["road"] == "main" and min(x for x, y in p["P"]) > 104 and min(y for x, y in p["P"]) > 0]
         assert (not ne) == gone and (wl.why["main read dropped: within 1 m of a lot boundary"] > 0) == gone, (y0, wl.why)
+    # H-A2k: a motorway centreline 5.25 m beyond the north kerb reads (nearer than the street's own 6.75 m): the north side is dropped;
+    # at 13.25 m beyond it is kept (the H-A2g neighbour rule passes on a continuous kerb)
+    for yf, gone in ((12.0, True), (20.0, False)):
+        wb = Main(roads[:1] + [({"OBJECTID": 12, "functionhierarchy": 1, "roadontype": 1, "roadnameoid": 12}, LineString([(-60, yf), (160, yf)]))], ground(), [], bx); wb.build()
+        nn = [p for p in wb.pieces if p["road"] == "main" and min(y for x, y in p["P"]) > 0]
+        assert (not nn) == gone and (wb.why["main read dropped: nearer a motorway centreline than its own"] > 0) == gone, (yf, wb.why)
     # H-A2g motorway batter: north kerb only x 0..30, a motorway centreline 13 m beyond it: that 30 m side has no reads in its 20 m neighbours, dropped
     def ground_short():
         g = ground()
