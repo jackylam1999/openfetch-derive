@@ -64,5 +64,26 @@ def main(a):
     print("written", d)
 
 
+# registry datum entries (openfetch data/sources/nsw/<council>.json "datum"), the one home of these facts; the rule is kerbtruth.py's:
+# ask the server for "served", read the numbers as "stored" when shift is "client". P-0343: C-B was asked for 4283 (its stored code), the
+# AGOL server moved it 0.48 W / 1.42 S itself, and the client shift only undid that (kerbs one datum shift south-west).
+REGISTRY = {"parramatta": ("EPSG:4283", "EPSG:4283", "client"), "canterbury-bankstown": ("EPSG:4283", "EPSG:4326", "client")}
+
+
+def plan(council, part):
+    """(srcsr the numbers are read as, outsr asked of the server) for one council layer, as the table above says"""
+    e = COUNCILS[council][part]
+    return e[1], (e[2] if len(e) > 2 else e[1])
+
+
+def selftest():
+    for c, (stored, served, shift) in REGISTRY.items():
+        for part in ("kerb", "foot"):
+            src, out = plan(c, part)
+            assert out == int(served.split(":")[1]), (c, part, "asked for", out, "registry serves", served)
+            assert src == int((stored if shift == "client" else served).split(":")[1]), (c, part, "read as", src)
+    print("kerbstate_fetch selftest pass")
+
+
 if __name__ == "__main__":
-    main(sys.argv[1:]) if len(sys.argv) == 4 else print(__doc__)
+    selftest() if sys.argv[1:] == ["--selftest"] else main(sys.argv[1:]) if len(sys.argv) == 4 else print(__doc__)
