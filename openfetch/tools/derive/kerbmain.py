@@ -645,6 +645,14 @@ class Main:
         return out, before
 
 
+    def _runs_on(self, W, q):
+        """H-A2q-l1: a centreline segment that ends within MC_OVER of the crossing still runs on when that end meets another street centreline
+        (a side street's segment starts at the node on the own street's centreline, only e m from the kerb: inner Sydney e 3-5 m < MC_OVER)"""
+        for d, E in ((q, W.coords[0]), (W.length - q, W.coords[-1])):
+            if d < MC_OVER and not any(o is not W and o.distance(Point(E[:2])) < 0.5 for o in (self.XG[k] for k in self.XT.query(Point(E[:2]).buffer(0.5)))):
+                return False
+        return True
+
 def _cross_hw(self, W, q, P0):
     """median LiDAR half-width of cross street W on P0's side, read MT_AT m along it each way (the way with more reads), or None"""
     best = []
@@ -755,7 +763,7 @@ def _mouth_cut(self, out):
                 if x.geom_type != "Point":
                     continue
                 q, s = W.project(x), L.project(x)
-                if min(q, W.length - q) < MC_OVER:
+                if min(q, W.length - q) < MC_OVER and not self._runs_on(W, q):
                     continue
                 tw = unit(np.array(W.interpolate(min(q + 1, W.length)).coords[0][:2]) - np.array(W.interpolate(max(q - 1, 0)).coords[0][:2]))
                 tl = unit(np.array(L.interpolate(min(s + 1, L.length)).coords[0][:2]) - np.array(L.interpolate(max(s - 1, 0)).coords[0][:2]))
@@ -937,6 +945,11 @@ def selftest():
     got = wf.mouth_cut([dict(P=[(40.0, 6.75), (160.0, 6.75)], road="main")])
     assert len(got) == 2 and 91.5 < max(x for x, y in got[0]["P"]) <= 92.01 and 107.99 <= min(x for x, y in got[1]["P"]) < 108.5, ("H-A2q mouth cut", [g["P"] for g in got])
     got = wf.mouth_cut([dict(P=[(40.0, -6.75), (160.0, -6.75)], road="main")]); assert len(got) == 1, "H-A2q: the south side (no street through it) stays whole"
+    # H-A2q-l1 (L1 v18: 28 lines ran straight across side-street mouths in inner Sydney): a narrow street's kerb 4 m off is crossed by the side
+    # street's segment 4 m from its node on the own centreline (< MC_OVER): still cut; a centreline that just ends near the line (no node) is not
+    got = wf.mouth_cut([dict(P=[(40.0, 4.0), (160.0, 4.0)], road="main")]); assert len(got) == 2, ("H-A2q-l1 cut at a near node", [g["P"] for g in got])
+    wst = Main(roads[:1] + [({"OBJECTID": 4, "functionhierarchy": 6, "roadontype": 1, "roadnameoid": 4}, LineString([(100, 1.5), (100, 90)]))], ground(), [], bx)
+    assert len(wst.mouth_cut([dict(P=[(40.0, 4.0), (160.0, 4.0)], road="main")])) == 1, "H-A2q-l1: a centreline ending 2.5 m past the line is no mouth"
     def ground_round():                                   # the corner kerb returns curve from x 92 / 108 (no main reads there) onto x 96 / 104 at y 11
         g = ground()
         for k in g.mem:
