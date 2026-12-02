@@ -10,7 +10,7 @@ closed block rings. Here the rise walk MR1 already trusts to JUDGE a side (kerbs
             every JW m window with JMIN reads (kerbstate H18); line = chain offset by e smoothed (median 9, then mean 5)
   guards    per read: within LOT_FRONT_D of a lot boundary (the lot front, H-A2d) is no read; per station (the stretch is dropped, the rest re-qualifies): light rail within TRAM_D (George St), an existing kerb alongside within
             ALONG_D, crossing an existing kerb; per piece (refused whole): within BLD_D of a building, LOT_SHARE or more inside private lots, loops
-  jogs      two pieces on one side, gap <= JOG_GAP m, no street between, nothing alongside: a straight taper (road "join")
+  jogs      two pieces on one side, gap <= JOG_GAP m, no street (fh 1-7) between on that side (one meeting from the other side does not count, H-A2e), nothing alongside: a straight taper (road "join")
   ends      each free end is closed by a tangent cubic fillet (road "join", <= END_R m) onto an existing kerb or another new line that crosses no
             centreline, kerb or building; the first STUB_L m of every cross street (fh 2-6) are walked too and a stub (road "stub") is kept
             only when a fillet lands on it. End rule (lead, 2 Dec): a mid-block free end is closed onto a kerb within END_CLOSE m or the
@@ -377,6 +377,17 @@ class Main:
                 self.why["median nose refused: crosses a street or kerb"] += 1; continue
             joins.append(dict(P=[tuple(x) for x in B], road="join")); closed |= {(id(m), k), (id(o), kk)}; self.why["median opening closed by a nose"] += 1
 
+    def on_side(self, W, seg, m, reach=15.0):
+        """does street W reach the side m is on near seg (H-A2e)? a side street meeting the chain from the other side, or ending on the
+        centreline, is not a mouth for this side: the kerb runs straight past it. Paths (fh 8+) are never streets here (WL is fh 1-7)."""
+        part = W.intersection(seg.buffer(reach))
+        for q in ks.parts(part):
+            for x in getattr(q, "coords", []):
+                j = int(np.argmin(np.hypot(*(m["C"] - np.array(x[:2])).T)))
+                if m["sg"] * (np.array(x[:2]) - m["C"][j]) @ m["N"][j] > 0.5:
+                    return True
+        return False
+
     def join(self, acc):
         why = self.why; mains = [m for m in acc if m["road"] in ("main", "median") and "G" in m]; joins = []
         closed = set()
@@ -387,7 +398,7 @@ class Main:
                     if b["s"][0] - a["s"][-1] > JOG_GAP:
                         continue
                     seg = shapely.ops.substring(G_, a["s"][-1] + 1, b["s"][0] - 1); T = LineString([a["P"][-1], b["P"][0]])
-                    if any(self.WG[k].intersects(seg.buffer(1.0)) and self.WL[k][0] not in a["ids"] for k in self.WT.query(seg.buffer(1.0))):
+                    if any(self.WG[k].intersects(seg.buffer(1.0)) and self.WL[k][0] not in a["ids"] and self.on_side(self.WG[k], seg, a) for k in self.WT.query(seg.buffer(1.0))):
                         why["jog refused: a street between"] += 1; continue
                     gap = (a["S"] > a["s"][-1]) & (a["S"] < b["s"][0])
                     if gap.any() and np.median(a["dx"][gap]) <= E_MAX:
@@ -604,6 +615,23 @@ def selftest():
         wl = Main(roads, ground(), [], bx, lots=[Polygon([(106, y0), (160, y0), (160, 40), (106, 40)])]); wl.build()
         ne = [p for p in wl.pieces if p["road"] == "main" and min(x for x, y in p["P"]) > 104 and min(y for x, y in p["P"]) > 0]
         assert (not ne) == gone and (wl.why["main read dropped: within 1 m of a lot boundary"] > 0) == gone, (y0, wl.why)
+    # H-A2e: the south kerb jogs out 2 m at x 60 with no reads x 52..68 (a bus bay mouth); a side street meeting from the NORTH at x 60 and a
+    # path (fh 9) across the south side at x 60 do not stop the jog; a street meeting from the south does
+    def ground_jog():
+        g = ground()
+        for k in g.mem:
+            X, Y = np.meshgrid(k[0] * 1000 + c, k[1] * 1000 + c); z = g.mem[k]
+            z = np.where((Y < 0) & (X > 60) & (np.abs(Y) < 9), 0.0, z); z = np.where((Y < 0) & (X > 60) & (np.abs(Y) >= 9), 0.15, z)
+            z = np.where((Y < 0) & (X > 52) & (X < 68) & (Y > -12), np.nan, z); g.mem[k] = z.astype(np.float32)
+        return g
+    def south(extra):
+        wj = Main(roads[:1] + extra, ground_jog(), [], [(-60, -100, 160, 100)]); wj.build()
+        return wj.why["jog joined"], wj.why["jog refused: a street between"]
+    north = [({"OBJECTID": 7, "functionhierarchy": 6, "roadontype": 1, "roadnameoid": 7}, LineString([(60, 0), (60, 60)]))]
+    path = [({"OBJECTID": 8, "functionhierarchy": 9, "roadontype": 1}, LineString([(60, 40), (60, -40)]))]
+    southst = [({"OBJECTID": 9, "functionhierarchy": 6, "roadontype": 1, "roadnameoid": 8}, LineString([(60, 0), (60, -60)]))]
+    base = south([]); assert base[0] >= 1 and base[1] == 0, base
+    assert south(north) == base and south(path) == base and south(southst) == (base[0] - 1, 1), (base, south(north), south(path), south(southst))
     # H-A2c: south kerb gone (no read on the median's side): the median is not drawn (it was the verge strip behind an unread kerb)
     def ground_nos():
         g = ground()
