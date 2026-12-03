@@ -41,7 +41,10 @@ DT, STEP, WALK = 0.25, 2.0, 25.0
 E_MIN, E_MAX, MED_N, MED_TOL, GAP, RUN_MIN = 2.0, 25.0, 9, 1.0, 6.0, 20.0
 JW, JMIN = ks.JW, ks.JMIN
 JOG_GAP, END_R, STUB_L, MOUTH_D, EDGE_D, END_CLOSE = 30.0, 12.0, 25.0, 15.0, 3.0, 1.5
-ALONG_D, ALONG_ANG, TRAM_D, BLD_D, LOT_SHARE = 3.0, 30.0, 15.0, 0.5, 0.2
+ALONG_D, ALONG_ANG, TRAM_D, BLD_D, LOT_SHARE = float(os.environ.get("KERBMAIN_ALONG_D", 3.5)), 30.0, 15.0, 0.5, 0.2
+# H-L6a (kerbs lead 6, 3 Dec 2026): ALONG_D 3.0 -> 3.5 = kerbreview BESIDE_D, the gate's own reach for a second kerb running beside one
+#   (N3 inner Sydney G3: a new end 3.37 m beside a traced collector ring and a new end sliding into a main ring 3.0 m out passed the 3 m guard
+#   and failed beside / merge). env KERBMAIN_ALONG_D: lab A/B only.
 LOT_FRONT_D = 1.0   # H-A2d (2 Dec 2026): a read this near a lot boundary is the lot front, not the kerb (cause C of the known-answer test)
 MED_W, MED_RUN, LEVEL, MED_AREA = (0.8, 8.0), 5, 0.10, 30.0
 FOLD_MIN = 2.5   # kerbreview FOLD_D: two faces of one outline nearer than this read as a fold or dup (hard flags), so a drawn median outline
@@ -408,7 +411,7 @@ class Main:
             if "ring" in m:
                 if self.ring_sharp(P) < RING_SHARE:
                     why["median refused: no kerb face round the ring (road crown, H-A2u)"] += 1; continue
-                if Polygon(P).area < MED_AREA or m["w"] < FOLD_MIN:
+                if Polygon(P).area < MED_AREA or m["w"] < FOLD_MIN or ring_folds(P):
                     why["median refused: under 30 m2 or under 2.5 m wide (kerbreview loop, fold)"] += 1; continue
                 if self.alongside(P, self.KL + lines, STRtree(self.KL + lines) if self.KL or lines else None).any():
                     why["median refused: existing kerb alongside"] += 1; continue
@@ -870,6 +873,18 @@ def _curl_cut(self, out):
     return out
 
 
+def ring_folds(P, d=FOLD_MIN, along=8.0):
+    """H-L6b (kerbs lead 6, 3 Dec 2026): a median ring whose outline comes back within d m of itself more than `along` m further round
+    (kerbreview fold: FOLD_D 2.5, FOLD_ALONG 8) has a nose or waist narrower than a kerb pair: refused whole (rings are kept whole or blank).
+    m["w"] is the strip width at the stations; the rounded noses can still pinch (N3 G3 fold, 37 m ring 334290,6245839)."""
+    B = Polygon(P).exterior; n = int(B.length // 1.0)
+    if n < 2 * along:
+        return False
+    D = np.arange(n) + 0.5; X = np.array([B.interpolate(x).coords[0][:2] for x in D])
+    dd = np.hypot(X[:, None, 0] - X[None, :, 0], X[:, None, 1] - X[None, :, 1]); a = np.abs(D[:, None] - D[None, :]); a = np.minimum(a, B.length - a)
+    return bool(((dd < d) & (a > along)).any())
+
+
 def _ring_sharp(self, P):
     """share of a ring's 1 m boundary stations with a kerb face (H-A2u); stations without ground both sides are not counted"""
     poly = Polygon(P); B = poly.exterior; n_ok = n = 0
@@ -1228,6 +1243,11 @@ def selftest():
     assert res[2000.0][0] < 8 and res[2000.0][1]["main read dropped: inside a private lot under 2000 m2 (fh 5-6, R2b)"] > 0, ("R2b", res[2000.0])
     # kerbstate's own rise test is unchanged (shared helper)
     assert ks.selftest() == 0
+    # H-L6b: a 20 x 2 m strip pinches under FOLD_MIN (refused); 20 x 3 m and a 40 x 6 m island with 1 m noses do not
+    assert ring_folds([(0, 0), (20, 0), (20, 2), (0, 2), (0, 0)]) and not ring_folds([(0, 0), (20, 0), (20, 3), (0, 3), (0, 0)])
+    assert not ring_folds([(0, 0), (40, 0), (41, 3), (40, 6), (0, 6), (-1, 3), (0, 0)])
+    # H-L6a: the existing-kerb guard reaches as far as kerbreview's beside check (a second kerb 3.37 m beside one passed at 3.0 m)
+    assert ALONG_D >= 3.5 or os.environ.get("KERBMAIN_ALONG_D")
     print("kerbmain selftest pass", dict(why))
     return 0
 
