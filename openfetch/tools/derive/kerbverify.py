@@ -18,7 +18,8 @@ type, run on every batch after seam (and on the known-answer set); never a rule 
             ("short remnant"); a line with no judged station at all is parked ("not judged").
 Thresholds measured (lead 9) on the known-answer set (council kerbs hidden; 50.7 km traced) and every labelled case: FACE_D 1.0, EXCESS 0.05,
 BEHIND 2.0, FAIL 0.5 over 10 m. KA: cuts 1.8 % of the kerb that is <= 1 m from the council kerb, 12.8 % of 1-3 m, 23 % of > 3 m; <= 1 m share
-88 -> 89.7 %. Sweep and cases: .notes/kerb-top10/lean/LAB.md, cases.json; kerb-regress.sh must pass before any threshold changes.
+88 -> 89.7 %. Bridge 12 m (Fable review, 3 Dec 2026; driveway laybacks no longer cut): <= 1 m 0.95 % (220 of 23,144 m), 1-3 m 11.5 %, > 3 m 21.0 %; planted
+recall (good lines moved 2 / 3 / 4.5 m into the road and behind the kerb) 96-100 % unchanged. Sweep and cases: .notes/kerb-top10/lean/LAB.md, cases.json; kerb-regress.sh must pass before any threshold changes.
 
     python3 kerbverify.py in.geojson pass.geojson parked.geojson --roads roads.json|dir --ground grid_dir [--why why.json] [--dump stations.json]
     python3 kerbverify.py --selftest
@@ -41,6 +42,8 @@ V_COV = 0.5
 V_FAIL = float(os.environ.get("KV_FAIL", 0.5))
 V_BEHIND = float(os.environ.get("KV_BEHIND", 2.0))
 V_KEEP = float(os.environ.get("KV_KEEP", 6.0))
+V_BRIDGE = float(os.environ.get("KV_BRIDGE", 12.0))   # bridge: a T1-only interior cut up to this long, straight, flanked by kept line, is not cut
+V_BR_DEV, V_BR_FLANK = float(os.environ.get("KV_BRIDGE_DEV", 0.5)), float(os.environ.get("KV_BRIDGE_FLANK", 6.0))
 V_T1 = int(os.environ.get("KV_T1", 1)); V_T2 = int(os.environ.get("KV_T2", 1))
 TT = np.arange(-3.0, 3.0 + 1e-9, DT)
 R1, R2 = "T1 no sharp kerb step (camber or flat ground)", "T2 behind its road's edge (past a bend or end, or in a footpath)"
@@ -154,10 +157,27 @@ class Verify:
         ok = s[(r1 == 1) & ~(r2 == 0)]       # stations with positive evidence: a sharp face and not behind the road edge
         spans = [(float(ok[ok < a].max()) + V_STEP / 2 if (ok < a).any() else 0.0, float(ok[ok > b].min()) - V_STEP / 2 if (ok > b).any() else L.length, w)
                  for a, b, w in spans]       # a cut runs on over unread stations to the nearest passing one: every kept end stands on evidence
-        return merge_spans(spans, L.length), info
+        return merge_spans(bridge(spans, L), L.length), info
 
 
-def merge_spans(spans, length):
+def bridge(spans, L):
+    """drop the T1-only cuts a kerb line simply runs across (a driveway layback: flat for 2 m past the line, kerb before and after): an
+    interior stretch <= V_BRIDGE m, with >= V_BR_FLANK m of kept line each side, straight within V_BR_DEV m of its chord (Fable review,
+    3 Dec 2026: KA good-kerb loss 1.8 -> 0.9 %, planted recall and cases unchanged). Anything else, or with a T2 reason, stays cut."""
+    if V_BRIDGE <= 0 or not spans:
+        return spans
+    m = merge_spans(spans, L.length, keep=0.0); out = []
+    for k, (a, b, w) in enumerate(m):
+        flanks = a - (m[k - 1][1] if k else 0.0), (m[k + 1][0] if k + 1 < len(m) else L.length) - b
+        if w == R1 and a > 1e-6 and b < L.length - 1e-6 and b - a <= V_BRIDGE and min(flanks) >= V_BR_FLANK:
+            ch = LineString([L.interpolate(a), L.interpolate(b)])
+            if ch.length > 0 and max(ch.distance(Point(c[:2])) for c in substring(L, a, b).coords) <= V_BR_DEV:
+                continue
+        out.append((a, b, w))
+    return out
+
+
+def merge_spans(spans, length, keep=None):
     """merge overlapping cut spans (the reason of the longer part wins; both named when both apply), then cut kept remnants < V_KEEP"""
     out = []
     for a, b, why in sorted(spans):
@@ -166,9 +186,10 @@ def merge_spans(spans, length):
             out[-1] = (pa, max(pb, b), pw if why in pw else pw + "; " + why)
         else:
             out.append((a, b, why))
+    keep_m = V_KEEP if keep is None else keep
     keep, prev = [], 0.0
     for a, b, why in out + [(length, length, None)]:
-        if a - prev < V_KEEP and a - prev > 1e-6:
+        if a - prev < keep_m and a - prev > 1e-6:
             keep.append((prev, a, "short remnant (< %.0f m left between cuts or at an end)" % V_KEEP))
         prev = max(prev, b)
     res = []
@@ -273,6 +294,18 @@ def selftest():
     # merge: a short gap between two cuts is cut too; a short remnant at an end is cut
     m = merge_spans([(10, 20, R1), (24, 40, R1)], 100.0); assert m[0][:2] == (10, 40) or any(w.startswith("short") for _, _, w in m), m
     m = merge_spans([(0, 96, R1)], 100.0); assert m[-1][1] == 100.0, m
+    # bridge: a 6 m flat driveway layback in a straight kerb is not cut; a 30 m flat stretch still is
+    class _Drive(_Fake):
+        def __init__(self, gaps):
+            _Fake.__init__(self, K=5.0); self.gaps = gaps
+
+        def height(self, X, Y):
+            h = _Fake.height(self, X, Y); X = np.asarray(X, float)
+            for a, b in self.gaps:
+                h = np.where((X >= a) & (X <= b) & (np.abs(Y) >= self.K), -0.02 * self.K + 0.01 * (np.abs(Y) - self.K), h)
+            return h
+    c = Verify(road, _Drive([(46, 52)])).cut_line(good)[0]; assert c == [], c
+    c = Verify(road, _Drive([(40, 70)])).cut_line(good)[0]; assert c and c[0][2] == R1, c
     # stepping tall wall is not a kerb face
     assert step_excess(np.where(TT > 0, 1.0, 0.0))[0] != step_excess(np.where(TT > 0, 0.15, 0.0))[0]
     print("kerbverify selftest ok")
