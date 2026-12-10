@@ -1,0 +1,108 @@
+# Building outlines from LiDAR for a whole ELVIS order: one job per LiDAR tile, then a join job (copy of
+# tools/derive-runner/.github/workflows/derive-roofs.yml in OpenFetch). The method is fetched at run time from a private repo
+# with the secret RECIPE_TOKEN; run details (reports, pictures, logs) are sealed with RESULTS_KEY, never shown in the log.
+# Start it by hand (Actions > derive-roofs > Run workflow) with the order's zip link while the link is live (about 2 days).
+# A box that fails its checks fails its job and is left out of the joined layer.
+# Results: artifact NAME-joined (NAME-combined.geojson.gz) and NAME-sealed (summary, per-box reports and pictures, logs).
+name: derive-roofs
+on:
+  workflow_dispatch:
+    inputs:
+      name: {description: 'Short name for the order, e.g. north-shore', required: true}
+      zip_url: {description: 'ELVIS zip link (https://elvis-downloads.s3.amazonaws.com/DATA_....zip)', required: true}
+      only: {description: 'Optional pilot box in MGA metres: xmin ymin xmax ymax (blank = every tile)', required: false, default: ''}
+      split: {description: 'Cut each tile into N x N smaller boxes (2 for dense tiles that ran out of memory; 1 = whole tiles)', required: false, default: '1'}
+      epsg: {description: 'MGA zone of the LiDAR tiles: 7856 (zone 56, default) or 7855 (zone 55, e.g. Albury)', required: false, default: '7856'}
+      recipe_ref: {description: 'Recipe version (branch or tag of the private repo)', required: false, default: 'main'}
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      boxes: ${{ steps.plan.outputs.boxes }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: {repository: jackylam1999/openfetch-tiles, ref: '${{ inputs.recipe_ref }}', token: '${{ secrets.RECIPE_TOKEN }}', path: _recipe, sparse-checkout: derive, persist-credentials: false}
+      - run: mv _recipe/derive/openfetch . && rm -rf _recipe
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install -q laspy remotezip shapely
+      - id: plan
+        run: echo "boxes=$(python3 openfetch/tools/derive/actions.py plan "$URL" plan.json $ONLY 2> plan.log)" >> "$GITHUB_OUTPUT"
+        env:
+          URL: ${{ inputs.zip_url }}
+          ONLY: ${{ inputs.only != '' && format('--only {0}', inputs.only) || '' }} --split ${{ inputs.split || '1' }}
+      - uses: actions/upload-artifact@v4
+        with: {name: plan, path: plan.json, retention-days: 3}
+  box:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        box: ${{ fromJSON(needs.plan.outputs.boxes) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: {repository: jackylam1999/openfetch-tiles, ref: '${{ inputs.recipe_ref }}', token: '${{ secrets.RECIPE_TOKEN }}', path: _recipe, sparse-checkout: derive, persist-credentials: false}
+      - run: mv _recipe/derive/openfetch . && rm -rf _recipe
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12', cache: pip, cache-dependency-path: openfetch/tools/derive/requirements.txt}
+      - run: pip install -q -r openfetch/tools/derive/requirements.txt
+      - uses: actions/download-artifact@v4
+        with: {name: plan}
+      - run: |
+          mkdir -p "out/$BOX"; rc=0
+          /usr/bin/time -v python3 openfetch/tools/derive/actions.py box "$NAME" "$URL" plan.json "$BOX" out > "out/$BOX/run.log" 2> "out/$BOX/time.log" || rc=$?
+          grep -E "Maximum resident|Elapsed" "out/$BOX/time.log" || true
+          if [ "$rc" = 0 ]; then echo "box $BOX: passed"; else echo "box $BOX: FAILED (details in the sealed artifact)"; fi
+          exit "$rc"
+        env:
+          NAME: ${{ inputs.name }}
+          URL: ${{ inputs.zip_url }}
+          BOX: ${{ matrix.box }}
+          MGA_EPSG: ${{ inputs.epsg }}
+      - if: always()
+        run: cd out && bash ../scripts/seal.sh ../box.sealed "$BOX/report.md" "$BOX/check.png" "$BOX/combined.geojson" "$BOX/traced.geojson" "$BOX/community.geojson" "$BOX/run.log" "$BOX/time.log"
+        env:
+          BOX: ${{ matrix.box }}
+          RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: 'box-${{ matrix.box }}', path: box.sealed, retention-days: 3, if-no-files-found: warn}
+  join:
+    needs: [plan, box]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: {repository: jackylam1999/openfetch-tiles, ref: '${{ inputs.recipe_ref }}', token: '${{ secrets.RECIPE_TOKEN }}', path: _recipe, sparse-checkout: derive, persist-credentials: false}
+      - run: mv _recipe/derive/openfetch . && rm -rf _recipe
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install -q remotezip laspy
+      - uses: actions/download-artifact@v4
+        with: {name: plan}
+      - uses: actions/download-artifact@v4
+        with: {pattern: box-*, path: sealed}
+      - run: |
+          mkdir -p boxes joined
+          for f in sealed/box-*/box.sealed; do bash scripts/unseal.sh "$f" boxes; done
+          python3 openfetch/tools/derive/actions.py join "$NAME" plan.json boxes joined > joined/join.log 2>&1
+          gzip -9 "joined/$NAME-combined.geojson"
+          echo "$(grep -c '| pass |' "joined/$NAME-summary.md" || true) boxes passed, $(grep -c '| FAIL |' "joined/$NAME-summary.md" || true) failed" | tee -a "$GITHUB_STEP_SUMMARY"
+          bash scripts/seal.sh "$NAME-sealed" "joined/$NAME-summary.md" joined/join.log boxes
+        env:
+          NAME: ${{ inputs.name }}
+          RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
+      - uses: actions/upload-artifact@v4
+        with: {name: '${{ inputs.name }}-joined', path: 'joined/${{ inputs.name }}-combined.geojson.gz'}
+      - uses: actions/upload-artifact@v4
+        with: {name: '${{ inputs.name }}-sealed', path: '${{ inputs.name }}-sealed'}
