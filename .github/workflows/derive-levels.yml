@@ -1,0 +1,51 @@
+# Stepped buildings ("levels") for one CBD area from an ELVIS order (copy of tools/derive-runner/.github/workflows/derive-levels.yml
+# in OpenFetch). The method is fetched at run time from a private repo with the secret RECIPE_TOKEN; run details are sealed with
+# RESULTS_KEY. Run by hand (Actions > derive-levels > Run workflow) while the zip link is live (about 2 days). The area FAILS when
+# a check trips: nothing is used. Result: artifact levels-NAME (nsw-levels-NAME.json + .bbox.json) and levels-NAME-sealed
+# (report, stats, log).
+name: derive-levels
+on:
+  workflow_dispatch:
+    inputs:
+      name: {description: 'Short name for the CBD area, e.g. parramatta-cbd', required: true}
+      zip_url: {description: 'ELVIS zip link (https://elvis-downloads.s3.amazonaws.com/DATA_....zip)', required: true}
+      box: {description: 'Area box in MGA metres: xmin ymin xmax ymax', required: true}
+      recipe_ref: {description: 'Recipe version (branch or tag of the private repo)', required: false, default: 'main'}
+permissions:
+  contents: read
+jobs:
+  levels:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: {repository: jackylam1999/openfetch-tiles, ref: '${{ inputs.recipe_ref }}', token: '${{ secrets.RECIPE_TOKEN }}', path: _recipe, sparse-checkout: derive, persist-credentials: false}
+      - run: mv _recipe/derive/openfetch . && rm -rf _recipe
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12', cache: pip, cache-dependency-path: openfetch/tools/derive/requirements.txt}
+      - run: pip install -q -r openfetch/tools/derive/requirements.txt remotezip pmtiles mapbox_vector_tile
+      - run: docker pull -q 3dgi/roofer:develop
+      - name: LAZ tiles touching the box
+        run: python3 scripts/laz_in_box.py "$URL" $BOX laz
+        env:
+          URL: ${{ inputs.zip_url }}
+          BOX: ${{ inputs.box }}
+      - run: |
+          mkdir -p out; rc=0
+          python3 openfetch/tools/derive/levels.py "$NAME" out $BOX laz/*.laz > out/run.log 2>&1 || rc=$?
+          if [ "$rc" = 0 ]; then echo "area $NAME: passed"; else echo "area $NAME: FAILED (details in the sealed artifact)"; fi
+          exit "$rc"
+        env:
+          NAME: ${{ inputs.name }}
+          BOX: ${{ inputs.box }}
+      - if: always()
+        run: bash scripts/seal.sh "levels-$NAME-sealed" out/report.md out/stats.json out/run.log
+        env:
+          NAME: ${{ inputs.name }}
+          RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
+      - uses: actions/upload-artifact@v4
+        with: {name: 'levels-${{ inputs.name }}', path: 'out/nsw-levels-*.json', if-no-files-found: warn}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: 'levels-${{ inputs.name }}-sealed', path: 'levels-${{ inputs.name }}-sealed', if-no-files-found: warn}

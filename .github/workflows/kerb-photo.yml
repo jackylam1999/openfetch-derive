@@ -1,0 +1,38 @@
+# Kerb photo model pilot on NSW aerial photos (NSW Imagery, CC BY 4.0) against council kerbs (copy of
+# tools/derive-runner/.github/workflows/kerb-photo.yml in OpenFetch). The method is fetched at run time from a private repo with
+# the secret RECIPE_TOKEN; everything it makes is sealed with RESULTS_KEY. Runs by hand (Actions > kerb-photo > Run workflow).
+# Result: artifact kerb-photo-sealed (scores, pictures, lines, model, log).
+name: kerb-photo
+on:
+  workflow_dispatch:
+    inputs:
+      steps: {description: 'Training steps', required: false, default: '3500'}
+      recipe_ref: {description: 'Recipe version (branch or tag of the private repo)', required: false, default: 'main'}
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: {repository: jackylam1999/openfetch-tiles, ref: '${{ inputs.recipe_ref }}', token: '${{ secrets.RECIPE_TOKEN }}', path: _recipe, sparse-checkout: derive, persist-credentials: false}
+      - run: mv _recipe/derive/openfetch . && rm -rf _recipe
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install -q torch --index-url https://download.pytorch.org/whl/cpu && pip install -q numpy scipy shapely scikit-image rasterio affine pillow matplotlib
+      - run: |
+          mkdir -p kp; rc=0
+          python3 openfetch/tools/derive/kerbphoto.py pilot kp > kp/run.log 2>&1 || rc=$?
+          if [ "$rc" = 0 ]; then echo "pilot: finished"; else echo "pilot: FAILED (details in the sealed artifact)"; fi
+          exit "$rc"
+        env:
+          KERB_STEPS: ${{ inputs.steps || '3500' }}
+      - if: always()
+        run: bash scripts/seal.sh kerb-photo-sealed kp/scores.json kp/run.log $(ls kp/*.png kp/*_derived_*.geojson kp/model.pt 2>/dev/null)
+        env:
+          RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: kerb-photo-sealed, path: kerb-photo-sealed, if-no-files-found: warn}
