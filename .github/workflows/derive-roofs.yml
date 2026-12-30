@@ -1,9 +1,10 @@
 # Building outlines from LiDAR for a whole ELVIS order: one job per LiDAR tile, then a join job (copy of
 # tools/derive-runner/.github/workflows/derive-roofs.yml in OpenFetch). The method is fetched at run time from a private repo
-# with the secret RECIPE_TOKEN; run details (reports, pictures, logs) are sealed with RESULTS_KEY, never shown in the log.
+# with the secret RECIPE_TOKEN; everything a run makes (outlines, reports, pictures, logs) is sealed with RESULTS_KEY, never shown
+# in the log. The input open_with (a public key) lets the starter open the results without RESULTS_KEY (scripts/unseal.sh).
 # Start it by hand (Actions > derive-roofs > Run workflow) with the order's zip link while the link is live (about 2 days).
 # A box that fails its checks fails its job and is left out of the joined layer.
-# Results: artifact NAME-joined (NAME-combined.geojson.gz) and NAME-sealed (summary, per-box reports and pictures, logs).
+# Results, both sealed: artifact NAME-joined (NAME-combined.geojson.gz) and NAME-sealed (summary, per-box reports and pictures, logs).
 name: derive-roofs
 on:
   workflow_dispatch:
@@ -14,6 +15,7 @@ on:
       split: {description: 'Cut each tile into N x N smaller boxes (2 for dense tiles that ran out of memory; 1 = whole tiles)', required: false, default: '1'}
       epsg: {description: 'MGA zone of the LiDAR tiles: 7856 (zone 56, default) or 7855 (zone 55, e.g. Albury)', required: false, default: '7856'}
       recipe_ref: {description: 'Recipe version (branch or tag of the private repo)', required: false, default: 'main'}
+      open_with: {description: 'Optional public key (base64) that may also open the results', required: false, default: ''}
 permissions:
   contents: read
 jobs:
@@ -24,6 +26,10 @@ jobs:
       boxes: ${{ steps.plan.outputs.boxes }}
     steps:
       - uses: actions/checkout@v4
+      - run: bash scripts/seal.sh --check
+        env:
+          OPEN_WITH: ${{ inputs.open_with }}
+          RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
       - uses: actions/checkout@v4
         with: {repository: jackylam1999/openfetch-tiles, ref: '${{ inputs.recipe_ref }}', token: '${{ secrets.RECIPE_TOKEN }}', path: _recipe, sparse-checkout: derive, persist-credentials: false}
       - run: mv _recipe/derive/openfetch . && rm -rf _recipe
@@ -98,11 +104,13 @@ jobs:
           python3 openfetch/tools/derive/actions.py join "$NAME" plan.json boxes joined > joined/join.log 2>&1
           gzip -9 "joined/$NAME-combined.geojson"
           echo "$(grep -c '| pass |' "joined/$NAME-summary.md" || true) boxes passed, $(grep -c '| FAIL |' "joined/$NAME-summary.md" || true) failed" | tee -a "$GITHUB_STEP_SUMMARY"
+          bash scripts/seal.sh "$NAME-joined.sealed" "joined/$NAME-combined.geojson.gz"
           bash scripts/seal.sh "$NAME-sealed" "joined/$NAME-summary.md" joined/join.log boxes
         env:
           NAME: ${{ inputs.name }}
+          OPEN_WITH: ${{ inputs.open_with }}
           RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
       - uses: actions/upload-artifact@v4
-        with: {name: '${{ inputs.name }}-joined', path: 'joined/${{ inputs.name }}-combined.geojson.gz'}
+        with: {name: '${{ inputs.name }}-joined', path: '${{ inputs.name }}-joined.sealed*'}
       - uses: actions/upload-artifact@v4
-        with: {name: '${{ inputs.name }}-sealed', path: '${{ inputs.name }}-sealed'}
+        with: {name: '${{ inputs.name }}-sealed', path: '${{ inputs.name }}-sealed*'}
