@@ -1,8 +1,8 @@
 # Stepped buildings ("levels") for one CBD area from an ELVIS order (copy of tools/derive-runner/.github/workflows/derive-levels.yml
-# in OpenFetch). The method is fetched at run time from a private repo with the secret RECIPE_TOKEN; run details are sealed with
-# RESULTS_KEY. Run by hand (Actions > derive-levels > Run workflow) while the zip link is live (about 2 days). The area FAILS when
-# a check trips: nothing is used. Result: artifact levels-NAME (nsw-levels-NAME.json + .bbox.json) and levels-NAME-sealed
-# (report, stats, log).
+# in OpenFetch). The method is fetched at run time from a private repo with the secret RECIPE_TOKEN; everything it makes is sealed with
+# RESULTS_KEY, and with the input open_with (a public key) the starter can open it too. Run by hand (Actions > derive-levels > Run
+# workflow) while the zip link is live (about 2 days). The area FAILS when a check trips: nothing is used. Results, both sealed:
+# artifact levels-NAME (nsw-levels-NAME.json + .bbox.json) and levels-NAME-sealed (report, stats, log).
 name: derive-levels
 on:
   workflow_dispatch:
@@ -11,6 +11,7 @@ on:
       zip_url: {description: 'ELVIS zip link (https://elvis-downloads.s3.amazonaws.com/DATA_....zip)', required: true}
       box: {description: 'Area box in MGA metres: xmin ymin xmax ymax', required: true}
       recipe_ref: {description: 'Recipe version (branch or tag of the private repo)', required: false, default: 'main'}
+      open_with: {description: 'Optional public key (base64) that may also open the results', required: false, default: ''}
 permissions:
   contents: read
 jobs:
@@ -19,6 +20,10 @@ jobs:
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
+      - run: bash scripts/seal.sh --check
+        env:
+          OPEN_WITH: ${{ inputs.open_with }}
+          RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
       - uses: actions/checkout@v4
         with: {repository: jackylam1999/openfetch-tiles, ref: '${{ inputs.recipe_ref }}', token: '${{ secrets.RECIPE_TOKEN }}', path: _recipe, sparse-checkout: derive, persist-credentials: false}
       - run: mv _recipe/derive/openfetch . && rm -rf _recipe
@@ -43,9 +48,15 @@ jobs:
         run: bash scripts/seal.sh "levels-$NAME-sealed" out/report.md out/stats.json out/run.log
         env:
           NAME: ${{ inputs.name }}
+          OPEN_WITH: ${{ inputs.open_with }}
+          RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
+      - run: bash scripts/seal.sh "levels-$NAME.sealed" out/nsw-levels-*.json
+        env:
+          NAME: ${{ inputs.name }}
+          OPEN_WITH: ${{ inputs.open_with }}
           RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
       - uses: actions/upload-artifact@v4
-        with: {name: 'levels-${{ inputs.name }}', path: 'out/nsw-levels-*.json', if-no-files-found: warn}
+        with: {name: 'levels-${{ inputs.name }}', path: 'levels-${{ inputs.name }}.sealed*', if-no-files-found: error}
       - if: always()
         uses: actions/upload-artifact@v4
-        with: {name: 'levels-${{ inputs.name }}-sealed', path: 'levels-${{ inputs.name }}-sealed', if-no-files-found: warn}
+        with: {name: 'levels-${{ inputs.name }}-sealed', path: 'levels-${{ inputs.name }}-sealed*', if-no-files-found: warn}
