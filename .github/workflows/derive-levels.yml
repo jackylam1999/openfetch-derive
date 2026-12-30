@@ -1,8 +1,8 @@
 # Stepped buildings ("levels") for one CBD area from an ELVIS order (copy of tools/derive-runner/.github/workflows/derive-levels.yml
 # in OpenFetch). The method is fetched at run time from a private repo with the secret RECIPE_TOKEN; everything it makes is sealed with
-# RESULTS_KEY, and with the input open_with (a public key) the starter can open it too. Run by hand (Actions > derive-levels > Run workflow) while the zip link is live (about 2 days). The area FAILS when
-# a check trips: nothing is used. Results, both sealed: artifact levels-NAME (nsw-levels-NAME.json +
-# .bbox.json) and levels-NAME-sealed (report, stats, log).
+# RESULTS_KEY, and with the input open_with (a public key) the starter can open it too. Run by hand (Actions > derive-levels > Run
+# workflow) while the zip link is live (about 2 days). The area FAILS when a check trips: nothing is used. Results, both sealed:
+# artifact levels-NAME (nsw-levels-NAME.json + .bbox.json) and levels-NAME-sealed (report, stats, log).
 name: derive-levels
 on:
   workflow_dispatch:
